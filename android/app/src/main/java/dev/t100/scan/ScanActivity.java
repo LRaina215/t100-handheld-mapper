@@ -47,7 +47,8 @@ public final class ScanActivity extends Activity {
         } else if (!requestedSavedMap.isEmpty()) {
             text = savedSyncFailed ? "实时预览 · 保存地图待同步" : "正在同步保存地图";
         } else if("已连接".equals(text)) {
-            if(poses==0)text="等待建图数据";
+            if(capture.playingReplay())text=poses==0 ? "等待回放数据" : "录包回放";
+            else if(poses==0)text="等待建图数据";
             else if(SystemClock.elapsedRealtime()-lastPose<2000)text="实时建图";
             else text="实时预览 · 等待新数据";
         }

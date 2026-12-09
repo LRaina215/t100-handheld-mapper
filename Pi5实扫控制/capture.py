@@ -6,6 +6,7 @@ from datetime import datetime
 from hashlib import file_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -14,9 +15,12 @@ import signal
 import sqlite3
 import subprocess
 import threading
+import tempfile
 import time
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile, ZIP_STORED
+
+import yaml
 
 from radar_standby import stop_live_lidar
 
@@ -28,6 +32,7 @@ ACTIVE = {'starting', 'recording', 'saving'}
 ID = re.compile(r'\d{8}-\d{6}-[0-9a-f]{6}')
 MIN_FREE = 1024**3
 MAP_VOXEL_M = 0.05
+STILL_SECONDS = 3
 
 
 @dataclass(frozen=True)
@@ -161,6 +166,8 @@ class Capture:
         self.worker = None
         self.session = None
         self.health = health
+        self.hold_started = None
+        self.playback = None
         previous = list(persisted_states())
         if previous:
             self.session = previous[-1]
@@ -215,7 +222,11 @@ class Capture:
 
     def public(self):
         with self.lock:
-            state = dict(self.session or {'state': 'idle'})
+            state = dict(self.playback or self.session or {'state': 'idle'})
+            if state['state'] == 'starting' and self.hold_started is not None:
+                seconds = max(0, math.ceil(STILL_SECONDS - self.health.quiet_seconds(self.hold_started)))
+                state['still_seconds'] = seconds
+                state['detail'] = f'请保持静止 · {seconds} 秒' if seconds else '请保持静止，等待首个位姿'
             if state['state'] == 'recording':
                 state['elapsed'] = int(time.monotonic() - self.recording_at)
                 if self.health is not None:
@@ -235,7 +246,7 @@ class Capture:
 
     def transfer_allowed(self):
         with self.lock:
-            return not self.session or self.session['state'] not in ACTIVE
+            return self.playback is None and (not self.session or self.session['state'] not in ACTIVE)
 
     def recordings(self):
         with self.lock:
@@ -246,6 +257,73 @@ class Capture:
                         and not archive.is_symlink() and archive.is_file()):
                     records.append(state)
             return records[::-1]
+
+    def saved_replays(self):
+        choices = {}
+        for state in self.recordings():
+            if state.get('source') != 'live':
+                continue
+            scan_id = state['id']
+            bag = SCANS / scan_id / 'bag'
+            if bag.is_symlink() or not any(p.is_file() and not p.is_symlink() for p in bag.glob('*.db3')):
+                continue
+            try:
+                info = yaml.safe_load((bag/'metadata.yaml').read_text())['rosbag2_bagfile_information']
+                seconds = math.ceil(info['duration']['nanoseconds'] / 1e9)
+                counts = {t['topic_metadata']['name']: t['message_count'] for t in info['topics_with_message_count']}
+                if seconds <= 0 or not all(counts.get(t) for t in TOPICS[:2]):
+                    continue
+                label = datetime.strptime(scan_id[:15], '%Y%m%d-%H%M%S').strftime('%m-%d %H:%M:%S')
+            except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+                continue
+            replay = Replay(f'实扫 {label} · {scan_id[-6:]}', bag, seconds)
+            choices['saved-' + scan_id] = (replay, state, all(counts.get(t) for t in TOPICS[2:]))
+        return choices
+
+    def replay_menu(self):
+        choices = {key: item[0] for key, item in self.saved_replays().items()}
+        choices.update({key: item for key, item in REPLAYS.items() if item.available()})
+        return [{'source': key, 'title': item.title, 'seconds': item.seconds} for key, item in choices.items()]
+
+    def play_saved(self, replay, record, has_poses):
+        player = mapper = None
+        issue = ''
+        try:
+            with tempfile.TemporaryDirectory(prefix='t100-replay-') as temp:
+                folder = Path(temp)
+                try:
+                    if not has_poses:
+                        mapper = self.fast_lio(folder, True)
+                    topics = TOPICS if has_poses else TOPICS[:2]
+                    player = child(folder, 'player', 'ros2', 'bag', 'play', str(replay.bag),
+                                   '--disable-keyboard-controls', '--clock', '100', '--delay', '1',
+                                   '--read-ahead-queue-size', '100', '--topics', *topics)
+                    with self.lock:
+                        if not self.cancel.is_set():
+                            self.recording_at = time.monotonic()
+                            self.playback.update(state='recording', detail='正在回放')
+                    while not self.cancel.wait(.2):
+                        if mapper is not None and mapper.poll() is not None:
+                            raise RuntimeError('回放里程计提前退出')
+                        if player.poll() is not None:
+                            if player.returncode:
+                                raise RuntimeError('录包播放失败')
+                            break
+                finally:
+                    stop(player)
+                    stop(mapper)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            issue = str(exc)
+        finally:
+            with self.lock:
+                self.playback = None
+                self.session = dict(record, detail=issue or '实扫录包回放已结束')
+
+    @staticmethod
+    def fast_lio(folder, simulated):
+        cfg = WORKSPACE/'mid360_agras_ros/share/mid360_agras_ros/config/fastlio_mid360_agras.yaml'
+        return child(folder, 'slam', str(WORKSPACE/'fast_lio/lib/fast_lio/fastlio_mapping'),
+                     '--ros-args', '--params-file', str(cfg), '-p', 'use_sim_time:=' + ('true' if simulated else 'false'))
 
     def delete_recordings(self, ids):
         if not isinstance(ids, list) or not ids or any(
@@ -278,6 +356,17 @@ class Capture:
         with self.lock:
             if self.worker and self.worker.is_alive():
                 return self.public()
+            if isinstance(source, str) and source.startswith('saved-'):
+                choice = self.saved_replays().get(source)
+                if choice is None:
+                    raise ValueError('这份实扫录包已删除或不可用')
+                replay, record, _ = choice
+                self.cancel.clear()
+                self.playback = dict(id=record['id'], state='starting', source=source,
+                                     replay_title=replay.title, replay_duration_s=replay.seconds, detail='正在打开实扫录包')
+                self.worker = threading.Thread(target=self.play_saved, args=choice)
+                self.worker.start()
+                return self.public()
             if free_bytes() < 2 * MIN_FREE:
                 raise ValueError('树莓派可用空间不足 2 GiB')
             if not isinstance(source, str) or (source not in REPLAYS and source != 'live'):
@@ -308,7 +397,10 @@ class Capture:
 
     def end(self):
         with self.lock:
-            if self.session and self.session['state'] in ('starting', 'recording'):
+            if self.playback is not None:
+                self.playback.update(state='saving', detail='正在停止回放')
+                self.cancel.set()
+            elif self.session and self.session['state'] in ('starting', 'recording'):
                 self.set(state='saving', detail='正在结束录包')
                 self.cancel.set()
             return self.public()
@@ -332,14 +424,11 @@ class Capture:
                     raise RuntimeError('T100 全周扫描初始化失败，请检查 Pi 的雷达日志')
                 if self.cancel.is_set():
                     raise RuntimeError('扫描已在启动阶段取消')
-            cfg = WORKSPACE/'mid360_agras_ros/share/mid360_agras_ros/config/fastlio_mid360_agras.yaml'
             if replay is not None and replay.frontend == 'KISS-ICP':
                 mapper = child(folder, 'slam', str(ROOT/'public/tools/venv/bin/python'),
                                str(Path(__file__).with_name('kiss_ros_preview.py')), '--voxel', '1.0')
-            else:
-                mapper = child(folder, 'slam', str(WORKSPACE/'fast_lio/lib/fast_lio/fastlio_mapping'),
-                               '--ros-args', '--params-file', str(cfg),
-                               '-p', 'use_sim_time:=' + ('true' if replay else 'false'))
+            elif replay is not None:
+                mapper = self.fast_lio(folder, True)
             recorder = child(folder, 'record', 'ros2','bag','record','--disable-keyboard-controls',
                              '-s','sqlite3','--storage-preset-profile','resilient',
                              '--max-cache-size','16777216','-o',str(folder/'bag'),
@@ -352,6 +441,24 @@ class Capture:
             else:
                 input_proc = child(folder, 'input',
                                    str(WORKSPACE/'mid360_agras_ros/lib/mid360_agras_ros/mid360_agras_node'))
+                if self.health is None:
+                    raise RuntimeError('无法接收启动静止检测数据')
+                with self.lock:
+                    self.hold_started = time.monotonic()
+                while self.health.quiet_seconds(self.hold_started) < STILL_SECONDS:
+                    if self.cancel.wait(.1):
+                        raise RuntimeError('扫描已在启动阶段取消')
+                    imu_lost = (time.monotonic() - self.hold_started > 15
+                                and self.health.status(self.hold_started)['imu'] == 'stale')
+                    if input_proc.poll() is not None or recorder.poll() is not None or imu_lost:
+                        raise RuntimeError('启动时未持续收到 IMU 数据，请检查雷达连接')
+                    if free_bytes() < MIN_FREE + sum(p.stat().st_size for p in (folder/'bag').glob('*.db3*')):
+                        raise RuntimeError('存储空间不足，已结束等待')
+                with self.lock:
+                    self.hold_started = None
+                    self.set(detail='请保持静止，正在等待首个位姿')
+                pose_start = time.monotonic()
+                mapper = self.fast_lio(folder, False)
             ready = wait_for(recorder, folder/'record.log',
                              lambda log: all(f"Subscribed to topic '{t}'" in log for t in TOPICS),
                              self.cancel, 20)
@@ -371,10 +478,15 @@ class Capture:
 
                 if not wait_for(input_proc, folder/'input.log', sensor_ready, self.cancel, 15):
                     raise RuntimeError('T100 未同时收到点云和 IMU 数据，检查雷达供电与网线')
+                while self.health.status(pose_start)['odom'] != 'live':
+                    if self.cancel.wait(.1):
+                        raise RuntimeError('扫描已在启动阶段取消')
+                    if mapper.poll() is not None or time.monotonic() - pose_start > 20:
+                        raise RuntimeError('未收到首个有效位姿，请保持静止后重新开始')
             with self.lock:
                 if not self.cancel.is_set():
                     self.recording_at = time.monotonic()
-                    self.set(state='recording', detail='正在扫描和录包')
+                    self.set(state='recording', detail='可以移动，正在建图' if source == 'live' else '正在扫描和录包')
             while not self.cancel.wait(0.5):
                 if mapper.poll() is not None or recorder.poll() is not None:
                     raise RuntimeError('里程计或录包进程提前退出')
@@ -395,6 +507,8 @@ class Capture:
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             reason = str(exc) if isinstance(exc, RuntimeError) else '无法启动扫描，请检查 Pi 日志'
         finally:
+            with self.lock:
+                self.hold_started = None
             try:
                 self.set(state='saving', detail=reason or '正在保存 ROS 2 录包')
             except OSError as exc:
@@ -525,8 +639,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(self.server.capture.public())
             return
         if self.path == '/replays':
-            self.reply({'replays': [{'source': key, 'title': replay.title, 'seconds': replay.seconds}
-                                    for key, replay in REPLAYS.items() if replay.available()]})
+            self.reply({'replays': self.server.capture.replay_menu()})
             return
         if self.path == '/recordings':
             self.reply({'recordings': self.server.capture.recordings()})

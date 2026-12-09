@@ -155,7 +155,7 @@ final class CaptureControls {
     private void pollAgain() {
         busy = false;
         main.removeCallbacks(refresh);
-        if (visible) main.postDelayed(refresh, 1300);
+        if (visible) main.postDelayed(refresh, "starting".equals(state) ? 300 : 1300);
     }
 
     private void command(String path, String data) {
@@ -195,6 +195,10 @@ final class CaptureControls {
         return "starting".equals(state) || "recording".equals(state);
     }
 
+    boolean playingReplay() {
+        return active() && !"live".equals(source);
+    }
+
     private boolean canStart() {
         return !commandPending && !manualExport && ("idle".equals(state) || "ready".equals(state) || "failed".equals(state));
     }
@@ -203,7 +207,7 @@ final class CaptureControls {
         if (active()) {
             action.setText("live".equals(source) ? "停止建图" : "停止回放");
         } else if ("saving".equals(state)) {
-            action.setText("正在保存");
+            action.setText(source.startsWith("saved-") ? "结束回放中" : "正在保存");
         } else {
             action.setText("开始实扫");
         }
@@ -225,6 +229,11 @@ final class CaptureControls {
         source = result.optString("source");
         sessionId = result.optString("id");
         String detail = result.optString("detail", "可开始实扫或回放");
+        boolean countdown = "starting".equals(stage) && result.has("still_seconds");
+        label.setTextSize(countdown ? 18 : 14);
+        if (countdown && result.optInt("still_seconds") > 0) {
+            detail = "保持静止   " + result.optInt("still_seconds") + " 秒";
+        }
         JSONArray interrupted = result.optJSONArray("interrupted_signals");
         boolean hadInterruption = interrupted != null && interrupted.length() > 0;
         boolean warning = hadInterruption;
@@ -251,7 +260,7 @@ final class CaptureControls {
         if (hadInterruption && ("ready".equals(stage) || "saving".equals(stage))) {
             detail += " · 本次曾中断";
         }
-        if ("recording".equals(stage) || "idle".equals(stage)) context.followLiveMap();
+        if ("starting".equals(stage) || "recording".equals(stage) || "idle".equals(stage)) context.followLiveMap();
         if ("ready".equals(stage)) {
             String id = result.optString("id");
             if (result.optBoolean("map")) syncSavedView(id);
