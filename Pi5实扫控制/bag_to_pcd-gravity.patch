@@ -1,0 +1,64 @@
+--- a/bag_to_pcd.py
++++ b/bag_to_pcd.py
+@@ -56,10 +56,15 @@
+     return points, voxel
+ 
+ 
+-def write_pcd(path, pts, t0):
++def write_pcd(path, pts, t0, frame=None):
++    label = '# FRAME map (+Z up)\n' if frame else ''
++    viewpoint = '1 0 0 0'
++    if frame:
++        x, y, z, w = frame['quaternion_xyzw']
++        viewpoint = ' '.join(format(v, '.12g') for v in (w,x,y,z))
+     n = len(pts)
+-    hdr = (f"# .PCD v0.7 - Point Cloud Data file format\n# t0 = {t0:.6f}\nVERSION 0.7\nFIELDS x y z intensity t\n"
+-           f"SIZE 4 4 4 4 4\nTYPE F F F F F\nCOUNT 1 1 1 1 1\nWIDTH {n}\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\n"
++    hdr = (f"# .PCD v0.7 - Point Cloud Data file format\n# t0 = {t0:.6f}\n{label}VERSION 0.7\nFIELDS x y z intensity t\n"
++           f"SIZE 4 4 4 4 4\nTYPE F F F F F\nCOUNT 1 1 1 1 1\nWIDTH {n}\nHEIGHT 1\nVIEWPOINT 0 0 0 {viewpoint}\n"
+            f"POINTS {n}\nDATA binary\n")
+     with open(path, "wb") as f:
+         f.write(hdr.encode())
+@@ -78,6 +83,7 @@
+     ap.add_argument("--odom-topic", default="/Odometry")
+     ap.add_argument("--max-map-points", type=int, help="cap preview size by increasing voxel size as needed")
+     ap.add_argument("--stats", help="write point count and effective voxel size as JSON")
++    ap.add_argument('--level-to-gravity', action='store_true', help='export FAST-LIO live data with map +Z up')
+     a = ap.parse_args()
+     if not np.isfinite(a.voxel) or a.voxel <= 0 or (a.max_map_points is not None and a.max_map_points < 8):
+         ap.error("voxel must be finite and positive; --max-map-points must be at least 8")
+@@ -104,6 +110,9 @@
+             break
+         if (a.start is not None and rel < a.start) or (a.end is not None and rel > a.end):
+             continue
++        if a.level_to_gravity and (msg.header.frame_id != 'camera_init' or
++                (topic == a.odom_topic and msg.child_frame_id != 'body')):
++            sys.exit('Unexpected source frame for FAST-LIO gravity alignment')
+         if topic == a.odom_topic:
+             p, q = msg.pose.pose.position, msg.pose.pose.orientation
+             traj.append((st, p.x, p.y, p.z, q.x, q.y, q.z, q.w))
+@@ -121,13 +130,21 @@
+             compact_at = max(5_000_000, 2 * pending)
+ 
+     pts, voxel = compact(chunks, voxel, a.max_map_points) if chunks else (np.zeros((0, 5), np.float32), voxel)
+-    write_pcd(a.pcd, pts, t0 or 0.0)
++    T = np.asarray(traj, dtype=np.float64).reshape(-1,8)
++    stats = dict(points=int(len(pts)), voxel_m=voxel, scans=scans)
++    frame = None
++    if a.level_to_gravity:
++        from gravity_frame import level_map
++        if not len(pts):
++            sys.exit('No registered points to level')
++        frame = level_map(a.bag, pts, T)
++        stats['frame'] = frame
++    write_pcd(a.pcd, pts, t0 or 0.0, frame)
+     print(f"scans {scans}, points {raw} -> map {len(pts)} points ({voxel} m voxel) -> {a.pcd}")
+     if a.stats:
+         with open(a.stats, "w") as report:
+-            json.dump(dict(points=int(len(pts)), voxel_m=voxel, scans=scans), report)
++            json.dump(stats, report)
+     if a.traj and traj:
+-        T = np.array(traj)
+         np.savetxt(a.traj, T, fmt="%.6f", delimiter=",", header="t,x,y,z,qx,qy,qz,qw", comments="")
+         length = np.linalg.norm(np.diff(T[:, 1:4], axis=0), axis=1).sum()
+         print(f"trajectory {len(T)} poses, {T[-1, 0] - T[0, 0]:.0f} s, path length {length:.1f} m -> {a.traj}")

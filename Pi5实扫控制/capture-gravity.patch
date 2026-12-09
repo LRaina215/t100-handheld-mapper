@@ -1,0 +1,16 @@
+--- a/capture.py
++++ b/capture.py
+@@ -432,9 +432,12 @@
+                 self.set(detail=reason or '正在重建 PCD')
+                 exporter = child(folder, 'export', 'python3', str(ROOT/'bag_to_pcd.py'),
+                                  str(bag), str(folder/'map.pcd'), '--traj', str(folder/'trajectory.csv'),
+-                                 '--voxel', str(MAP_VOXEL_M), '--max-map-points','1200000','--stats',str(folder/'map-stats.json'))
++                                 '--voxel', str(MAP_VOXEL_M), '--max-map-points','1200000','--stats',str(folder/'map-stats.json'),
++                                 *(['--level-to-gravity'] if source == 'live' else []))
+                 has_map = exporter.wait() == 0 and all((folder/name).is_file() for name in
+                                                        ('map.pcd','map-stats.json','trajectory.csv'))
++                if source == 'live' and not has_map:
++                    reason = ' · '.join(filter(None, [reason, '已保留原始录包，重力对齐地图未生成']))
+             self.set(detail=reason or '正在打包，完成后手机会自动下载')
+             report = {'id': folder.name, 'source': source, 'topics': counts,
+                       'frontend': self.session.get('frontend', 'FAST-LIO'),

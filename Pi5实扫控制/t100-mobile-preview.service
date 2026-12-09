@@ -1,0 +1,10 @@
+[Unit]
+Description=T100 map preview for the Android viewer
+
+[Service]
+ExecStart=/usr/bin/bash %h/t100-replay/mobile/pi/start.sh
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=default.target

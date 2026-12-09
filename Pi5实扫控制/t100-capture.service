@@ -1,0 +1,13 @@
+[Unit]
+Description=T100 phone scan and ROS bag controller
+After=t100-mobile-preview.service
+
+[Service]
+ExecStart=/usr/bin/bash %h/t100-replay/mobile/pi/capture-start.sh
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=180
+
+[Install]
+WantedBy=default.target

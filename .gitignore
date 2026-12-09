@@ -1,0 +1,15 @@
+.DS_Store
+._*
+__pycache__/
+*.py[cod]
+/android/build/
+/实扫地图/
+/电台外壳-A1打印/
+/result.json
+*.bag
+*.db3*
+*.mcap
+*.pcd
+*.keystore
+*.jks
+.env
