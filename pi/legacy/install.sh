@@ -9,7 +9,7 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 work=$(mktemp -d "$dest/.standby-install.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -p "$target" "$work/capture.py"
-cp "$src/radar_standby.py" "$work/radar_standby.py"
+cp "$src/../radar_standby.py" "$work/radar_standby.py"
 if ! patch --reverse --dry-run --force --fuzz=0 --quiet -d "$work" -p1 < "$src/capture-standby.patch" >/dev/null 2>&1; then
     patch --batch --forward --fuzz=0 -d "$work" -p1 < "$src/capture-standby.patch"
 fi

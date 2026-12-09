@@ -18,7 +18,7 @@ for file in "${files[@]}"; do
 done
 cp -p "$root/bag_to_pcd.py" "$work/new/bag_to_pcd.py"
 cp -p "$dest/capture.py" "$work/new/mobile/pi/capture.py"
-cp "$src/gravity_frame.py" "$work/new/gravity_frame.py"
+cp "$src/../gravity_frame.py" "$work/new/gravity_frame.py"
 apply_if_needed(){
     local dir=$1 patchfile=$2
     if ! patch --reverse --dry-run --force --fuzz=0 --quiet -d "$dir" -p1 < "$patchfile" >/dev/null 2>&1; then
