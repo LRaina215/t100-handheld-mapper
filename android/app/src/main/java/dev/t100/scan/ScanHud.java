@@ -309,7 +309,7 @@ final class ScanHud extends FrameLayout {
                 +String.format(Locale.CHINA,"\n%,d 点　%,d 个位姿",points,poses)
                 +"\n点云预览　"+link+(info.optString("id").isEmpty()?"":"\n录包　"+info.optString("id"))
                 +(hasGrid?"\n"+gridStatus:"")+(transfer.isEmpty()?"":"\n"+transfer)
-                +"\n\n白线　最近轨迹　　青绿箭头　设备朝向\n琥珀色　刚加入预览的点　　◇　起点";
+                +"\n\n白线　最近轨迹　　青绿箭头　行进方向\n琥珀色　刚加入预览的点　　◇　起点";
         if(headline.isEmpty()){center.setVisibility(GONE);}else{
             big.setText(headline);big.setTextSize(starting&&info.optInt("still_seconds",-1)>0?50:27);
             prompt.setText(sub);center.setVisibility(VISIBLE);

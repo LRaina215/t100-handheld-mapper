@@ -123,9 +123,10 @@ public final class ScanActivity extends Activity {
             if (!id.equals(requestedSavedMap)) return;
             FloatBuffer gridPoses = saved.poses.asReadOnlyBuffer();
             map.showSavedView(saved, sameScan && poses > 0 && displayedSavedMap.isEmpty());
+            float forwardX = map.travelHeading.x(), forwardY = map.travelHeading.y();
             main.post(() -> {
                 grid.resetTrack(id);
-                grid.appendTrack(gridPoses, saved.poseCount);
+                grid.appendTrack(gridPoses, saved.poseCount, false, forwardX, forwardY);
             });
             points = saved.pointCount;
             poses = saved.poseCount;
@@ -182,7 +183,8 @@ public final class ScanActivity extends Activity {
                             if(kind==3&&n>0){
                                 FloatBuffer gridPoses = data.asReadOnlyBuffer();
                                 map.trajectory(data,n);
-                                main.post(() -> grid.appendTrack(gridPoses, n, liveIncrement));
+                                float forwardX = map.travelHeading.x(), forwardY = map.travelHeading.y();
+                                main.post(() -> grid.appendTrack(gridPoses, n, liveIncrement, forwardX, forwardY));
                                 poses+=n;lastPose=SystemClock.elapsedRealtime();
                             }
                         } finally {done.countDown();}

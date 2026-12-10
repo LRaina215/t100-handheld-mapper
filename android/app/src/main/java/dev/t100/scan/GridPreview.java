@@ -144,6 +144,7 @@ final class GridPreview extends View {
         // An incoming stream reset invalidates the previous live frame as well as its poses.
         if (savedId.isEmpty() && frame != null && frame.geometry != null && frame.geometry.live) frame = null;
         poseCount = 0;
+        headingX = headingY = 0;
         tailStart = 0;
         tailSize = 0;
         route.rewind();
@@ -151,22 +152,20 @@ final class GridPreview extends View {
         invalidate();
     }
 
-    void appendTrack(FloatBuffer poses, int count) { appendTrack(poses, count, false); }
-
-    void appendTrack(FloatBuffer poses, int count, boolean liveIncrement) {
+    void appendTrack(FloatBuffer poses, int count, boolean liveIncrement, float forwardX, float forwardY) {
+        headingX = forwardX;
+        headingY = forwardY;
         long now = SystemClock.elapsedRealtime();
         if (!liveIncrement) tailSize = 0;
         // SavedView sends the whole ordered route without timestamps. Highlight its final approach.
         int savedTail = trackId.isEmpty() ? count : Math.max(0, count - 100);
         for (int i = 0; i < count; i++) {
-            x = poses.get(); y = poses.get(); poses.get();
-            float qx = poses.get(), qy = poses.get(), qz = poses.get(), qw = poses.get();
+            x = poses.get(); y = poses.get();
+            poses.position(poses.position() + 5); // Z and body orientation are not needed for the 2-D track.
             if (poseCount == 0) {
                 startX = x; startY = y;
                 route.moveTo(x, y);
             } else route.lineTo(x, y);
-            headingX = 1 - 2 * (qy*qy + qz*qz);
-            headingY = 2 * (qx*qy + qw*qz);
             poseCount++;
             if (liveIncrement || i >= savedTail) {
                 int index = (tailStart + tailSize) % RECENT_POSES;

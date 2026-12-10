@@ -7,7 +7,7 @@ import java.nio.FloatBuffer;
 
 import static android.opengl.GLES20.*;
 
-/** A solid direction marker in the LiDAR body frame (+X forward, +Z up). */
+/** A solid travel marker: local +X follows the horizontal track and +Z stays up in the map. */
 final class PoseArrow {
     private static final float TIP = .98f, SPAN = 1.67f;
     // Both sections start at the narrow upper spine. The swept trailing edge makes
@@ -87,18 +87,12 @@ final class PoseArrow {
         for(float[] p:new float[][]{a,b,c}) mesh.put(p).put(nx/length).put(ny/length).put(nz/length).put(finish);
     }
 
-    void draw(float[] pose, float[] vp, float[] view, float projectionY, int height, float density) {
+    void draw(float[] pose, TravelHeading heading, float[] vp, float[] view, float projectionY, int height, float density) {
         float clipW = vp[3]*pose[0] + vp[7]*pose[1] + vp[11]*pose[2] + vp[15];
         if (height <= 0 || projectionY <= 0 || clipW <= .001f) return;
-        float x=pose[3], y=pose[4], z=pose[5], w=pose[6];
-        float normSquared=x*x+y*y+z*z+w*w;
-        if (!(normSquared > .0001f)) return;
-        float k=2f/normSquared;
-        // Android matrices are column-major. The first column is the measured forward axis.
         Matrix.setIdentityM(model,0);
-        model[0]=1-k*(y*y+z*z); model[1]=k*(x*y+w*z); model[2]=k*(x*z-w*y);
-        model[4]=k*(x*y-w*z); model[5]=1-k*(x*x+z*z); model[6]=k*(y*z+w*x);
-        model[8]=k*(x*z+w*y); model[9]=k*(y*z-w*x); model[10]=1-k*(x*x+y*y);
+        model[0] = heading.x();  model[1] = heading.y();
+        model[4] = -heading.y(); model[5] = heading.x();
         model[12]=pose[0]; model[13]=pose[1]; model[14]=pose[2];
         float targetPixels=Math.min(48*density,.17f*height);
         float scale=targetPixels * (2*clipW/(projectionY*height)) / SPAN;

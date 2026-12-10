@@ -22,8 +22,9 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     // Two strip vertices per pose: xyz, tangent xyz, and side. The vertex shader applies the pixel width.
     private static final int STRIP_FLOATS = 7;
     private FloatBuffer strip = buffer(24000 * 2 * STRIP_FLOATS);
+    final TravelHeading travelHeading = new TravelHeading();
     private final PoseArrow poseArrow = new PoseArrow();
-    private final FloatBuffer marker = buffer(30);
+    private final FloatBuffer marker = buffer(12 * 3);
     private final float[] identity = new float[16], p0 = new float[4];
     private final float density;
     private float fixedHeight, floorZ;
@@ -109,6 +110,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
     private static float clamp(float v, float lo, float hi) { return Math.max(lo, Math.min(hi, v)); }
     void resetMap() {
+        travelHeading.reset();
         minX = minY = Float.POSITIVE_INFINITY;
         maxX = maxY = Float.NEGATIVE_INFINITY;
         horizontalOffset = 0;
@@ -137,6 +139,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         trail.position(poses*3);
         for (int i = 0; i < n; i++) {
             data.get(last);
+            travelHeading.add(last[0], last[1]);
             if (i == 0 && poses == 0) { fixedHeight = last[2]; floorZ = fixedHeight - 1.2f; }
             trail.put(last, 0, 3);
             int index = poses + i;
@@ -548,7 +551,10 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         if (count > 0) drawCloud(now);
         if (poses > 0) drawTrack(now);
         glDisableVertexAttribArray(coord);
-        if (poses > 0) poseArrow.draw(last, vp, view, camera == Camera.PLAN ? planProjection[5] : proj[5], getHeight(), density);
+        if (poses > 0 && travelHeading.known()) {
+            poseArrow.draw(last, travelHeading, vp, view, camera == Camera.PLAN ? planProjection[5] : proj[5],
+                    getHeight(), density);
+        }
         boolean moving = easing || !fresh.isEmpty();
         if ((moving || (!savedScene && recentStart < poses) || now < returnUntil) && tickPending.compareAndSet(false,true)) {
             postDelayed(tick,moving ? 50 : 240);
@@ -592,7 +598,17 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
             glUniform3f(tint, .93f, .96f, .97f);
             draw(marker, 10, GL_TRIANGLE_STRIP, 0);
         }
-
+        if (!travelHeading.known() && project(last[0], last[1], last[2], p0)) {
+            // The scan has a position but has not moved far enough for a heading.
+            marker.clear();
+            for (int i = 0; i < 12; i++) {
+                double angle = 2 * Math.PI * i / 12;
+                vertex(p0, 4 * density * (float)Math.cos(angle), 4 * density * (float)Math.sin(angle));
+            }
+            marker.position(0);
+            glUniform3f(tint, .24f, .94f, .78f);
+            draw(marker, 12, GL_TRIANGLE_FAN, 0);
+        }
     }
 
     private void diamondRing(float[] p, float outer, float inner) {
