@@ -35,8 +35,8 @@ public final class ScanActivity extends Activity {
     private MapView map;
     private GridPreview grid;
     private LinearLayout gridPanel;
-    private TextView gridCaption, roof, follow, plan;
-    private boolean gridExpanded, hasGrid;
+    private TextView gridCaption, roof, follow, plan, frontierToggle;
+    private boolean gridExpanded, hasGrid, showFrontiers;
     private FrameLayout.LayoutParams miniLayout;
     private String gridStatus = "等待二维栅格";
     private TextView status;
@@ -88,7 +88,7 @@ public final class ScanActivity extends Activity {
         gridPanel.setElevation(dp(2));
         gridCaption = new TextView(this);
         gridCaption.setGravity(Gravity.CENTER_VERTICAL);
-        gridCaption.setText("二维地图　放大 ↗");
+        gridCaption.setSingleLine(true);
         gridCaption.setTextSize(12);
         gridCaption.setTextColor(0xffe9f6f5);
         gridCaption.setPadding(dp(8), 0, dp(8), 0);
@@ -106,6 +106,15 @@ public final class ScanActivity extends Activity {
         roof=label("显示顶部",14);
         TextView fit=label("全图",14);
         plan=label("地图视图 ▾",14);
+        frontierToggle = label("", 14);
+        showFrontiers = getPreferences(MODE_PRIVATE).getBoolean("showFrontiers", true);
+        updateFrontierControls();
+        frontierToggle.setVisibility(View.GONE);
+        frontierToggle.setOnClickListener(v -> {
+            showFrontiers = !showFrontiers;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("showFrontiers", showFrontiers).apply();
+            updateFrontierControls();
+        });
         follow=label("近景跟随",14);
         roof.setOnClickListener(v -> {
             boolean hidden = roof.isSelected();
@@ -132,7 +141,7 @@ public final class ScanActivity extends Activity {
         });
         fit.setOnClickListener(v -> { if (gridExpanded) grid.fit(); else map.overview(); });
         follow.setOnClickListener(v->map.followPose());
-        controls.addView(roof);LinearLayout.LayoutParams item=new LinearLayout.LayoutParams(-2,-2);item.leftMargin=dp(7);controls.addView(fit,item);controls.addView(plan,item);controls.addView(follow,item);
+        controls.addView(roof);LinearLayout.LayoutParams item=new LinearLayout.LayoutParams(-2,-2);item.leftMargin=dp(7);controls.addView(frontierToggle,item);controls.addView(fit,item);controls.addView(plan,item);controls.addView(follow,item);
         FrameLayout.LayoutParams bottom=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);
         bottom.setMargins(0,0,dp(16),dp(12));root.addView(controls,bottom);
         TextView scan=label("开始实扫",14), replay=label("回放",14), history=label("录包",14);
@@ -180,6 +189,13 @@ public final class ScanActivity extends Activity {
     }
     @Override protected void onDestroy(){ capture.destroy(); super.onDestroy(); }
 
+    private void updateFrontierControls() {
+        grid.setShowFrontiers(showFrontiers);
+        frontierToggle.setText(showFrontiers ? "补扫提示 开" : "补扫提示 关");
+        frontierToggle.setTextColor(showFrontiers ? 0xffffb16f : 0xffe9f6f5);
+        gridCaption.setText(showFrontiers && grid.hasFrontiers() ? "二维地图 · 橙线可补扫 ↗" : "二维地图　放大 ↗");
+    }
+
     private void setGridExpanded(boolean expanded) {
         if (gridExpanded == expanded) return;
         gridExpanded = expanded;
@@ -191,6 +207,7 @@ public final class ScanActivity extends Activity {
         gridPanel.setLayoutParams(expanded ? new FrameLayout.LayoutParams(-1, -1) : miniLayout);
         gridCaption.setVisibility(expanded ? View.GONE : View.VISIBLE);
         gridPanel.setVisibility(expanded || hasGrid ? View.VISIBLE : View.GONE);
+        frontierToggle.setVisibility(expanded ? View.VISIBLE : View.GONE);
         roof.setVisibility(expanded ? View.GONE : View.VISIBLE);
         follow.setVisibility(expanded ? View.GONE : View.VISIBLE);
         plan.setText(expanded ? "收起小地图" : "地图视图 ▾");
@@ -205,7 +222,7 @@ public final class ScanActivity extends Activity {
     void clearGrid() {
         hasGrid = false;
         grid.fit();
-        grid.setBitmap(null);
+        grid.setFrame(null, GridFrontiers.NONE);
         if (!gridExpanded) gridPanel.setVisibility(View.GONE);
     }
 
@@ -214,9 +231,10 @@ public final class ScanActivity extends Activity {
         if (gridExpanded) status.setText(message);
     }
 
-    void showGrid(Bitmap bitmap, boolean finished) {
+    void showGrid(Bitmap bitmap, float[] openings, boolean finished) {
         hasGrid = true;
-        grid.setBitmap(bitmap);
+        grid.setFrame(bitmap, openings);
+        updateFrontierControls();
         gridPanel.setVisibility(View.VISIBLE);
         setGridStatus((finished ? "已保存栅格" : "实时栅格") + "　白 空闲 · 黑 障碍 · 灰 未知");
     }

@@ -334,6 +334,7 @@ final class CaptureControls {
         gridLoading = true;
         views.execute(() -> {
             Bitmap bitmap = null;
+            float[] frontiers = GridFrontiers.NONE;
             String message = null;
             boolean missing = false;
             try {
@@ -350,6 +351,7 @@ final class CaptureControls {
                             options.inPreferredConfig = Bitmap.Config.RGB_565;
                             bitmap = BitmapFactory.decodeStream(in, null, options);
                             if (bitmap == null) throw new IOException("Invalid grid image");
+                            frontiers = GridPreview.findFrontiers(bitmap);
                         }
                     } else {
                         throw new IOException("Grid HTTP " + code);
@@ -359,6 +361,7 @@ final class CaptureControls {
                 message = "二维栅格暂时未更新";
             }
             final Bitmap image = bitmap;
+            final float[] openings = frontiers;
             final String info = message;
             final boolean finalMissing = finished && missing;
             main.post(() -> {
@@ -370,7 +373,7 @@ final class CaptureControls {
                     return;
                 }
                 if (image != null) {
-                    context.showGrid(image, finished);
+                    context.showGrid(image, openings, finished);
                     if (finished) finalGridStatus = "已保存栅格　白 空闲 · 黑 障碍 · 灰 未知";
                 } else {
                     if (finalMissing) {
