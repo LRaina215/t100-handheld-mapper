@@ -267,40 +267,43 @@ final class GridPreview extends View {
             if (i == 0) recent.moveTo(tailX[at], tailY[at]);
             else recent.lineTo(tailX[at], tailY[at]);
         }
-        trackPaint.setStrokeWidth(2.7f * unit);
+        float recentWidth = 2.7f * unit;
+        trackPaint.setStrokeWidth(recentWidth);
         trackPaint.setColor(0xfff2f7f8);
         canvas.drawPath(recent, trackPaint);
         symbol.rewind();
-        float radius = 5 * unit;
+        float radius = .83f * recentWidth;
         symbol.moveTo(startX, startY + radius);
         symbol.lineTo(startX + radius, startY);
         symbol.lineTo(startX, startY - radius);
         symbol.lineTo(startX - radius, startY);
         symbol.close();
         trackPaint.setStyle(Paint.Style.STROKE);
-        trackPaint.setStrokeWidth(3.1f * unit);
+        trackPaint.setStrokeWidth(.52f * recentWidth);
         trackPaint.setColor(DARK);
         canvas.drawPath(symbol, trackPaint);
-        trackPaint.setStrokeWidth(1.65f * unit);
+        trackPaint.setStrokeWidth(.32f * recentWidth);
         trackPaint.setColor(0xfff2f7f8);
         canvas.drawPath(symbol, trackPaint);
         symbol.rewind();
         float norm = (float)Math.hypot(headingX, headingY);
-        if (norm < 0.05f) symbol.addCircle(x, y, 5 * unit, Path.Direction.CW);
+        if (norm < 0.05f) symbol.addCircle(x, y, .40f * recentWidth, Path.Direction.CW);
         else {
-            float dx = 11 * unit * headingX / norm, dy = 11 * unit * headingY / norm;
-            symbol.moveTo(x + dx, y + dy);
-            symbol.lineTo(x - 0.64f*dx - 0.70f*dy, y - 0.64f*dy + 0.70f*dx);
-            symbol.lineTo(x - 0.21f*dx, y - 0.21f*dy);
-            symbol.lineTo(x - 0.64f*dx + 0.70f*dy, y - 0.64f*dy - 0.70f*dx);
+            float scale = PoseArrow.scaleForStroke(recentWidth);
+            float dx = scale * headingX / norm, dy = scale * headingY / norm;
+            float rearX = x + PoseArrow.WING_BACK * dx, rearY = y + PoseArrow.WING_BACK * dy;
+            symbol.moveTo(x + PoseArrow.TIP * dx, y + PoseArrow.TIP * dy);
+            symbol.lineTo(rearX - PoseArrow.HALF_WIDTH * dy, rearY + PoseArrow.HALF_WIDTH * dx);
+            symbol.lineTo(x + PoseArrow.NOTCH * dx, y + PoseArrow.NOTCH * dy);
+            symbol.lineTo(rearX + PoseArrow.HALF_WIDTH * dy, rearY - PoseArrow.HALF_WIDTH * dx);
             symbol.close();
         }
-        drawSymbol(canvas, 0xff3ef0c8, unit);
+        drawSymbol(canvas, 0xff3ef0c8, recentWidth);
     }
 
-    private void drawSymbol(Canvas canvas, int color, float unit) {
+    private void drawSymbol(Canvas canvas, int color, float strokeWidth) {
         trackPaint.setStyle(Paint.Style.FILL_AND_STROKE);
-        trackPaint.setStrokeWidth(2 * unit);
+        trackPaint.setStrokeWidth(.12f * strokeWidth);
         trackPaint.setColor(0xff11232b);
         canvas.drawPath(symbol, trackPaint);
         trackPaint.setStyle(Paint.Style.FILL);

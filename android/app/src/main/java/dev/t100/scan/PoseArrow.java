@@ -9,7 +9,12 @@ import static android.opengl.GLES20.*;
 
 /** A solid travel marker: local +X follows the horizontal track and +Z stays up in the map. */
 final class PoseArrow {
-    private static final float TIP = .98f, SPAN = 1.67f;
+    static final float TIP = .98f, WING_BACK = -.69f, HALF_WIDTH = .52f, NOTCH = -.265f;
+
+    // The same plan silhouette follows the line weight in the GL view and the Canvas inset.
+    static float scaleForStroke(float strokeWidth) {
+        return 1.45f * strokeWidth / (2 * HALF_WIDTH);
+    }
     // Both sections start at the narrow upper spine. The swept trailing edge makes
     // a deep V around the pose, so the two wings remain distinct from the rear.
     private static final float[][] MID = {
@@ -19,8 +24,8 @@ final class PoseArrow {
     };
     private static final float[][] TAIL = {
         {-.26f,.035f,.16f}, {-.26f,-.035f,.16f}, {-.62f,-.46f,.035f},
-        {-.69f,-.52f,-.015f}, {-.64f,-.46f,-.088f}, {-.24f,0,-.12f},
-        {-.64f,.46f,-.088f}, {-.69f,.52f,-.015f}, {-.62f,.46f,.035f}
+        {WING_BACK,-HALF_WIDTH,-.015f}, {-.64f,-.46f,-.088f}, {-.24f,0,-.12f},
+        {-.64f,.46f,-.088f}, {WING_BACK,HALF_WIDTH,-.015f}, {-.62f,.46f,.035f}
     };
     private static final int STRIDE = 7 * Float.BYTES;
     private final float[] model = new float[16], mvp = new float[16], mv = new float[16];
@@ -50,7 +55,7 @@ final class PoseArrow {
 
         FloatBuffer mesh = ByteBuffer.allocateDirect(TAIL.length * 6 * 3 * STRIDE)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer();
-        float[] rear = {-.265f,0,.015f}, tip = {TIP,0,.015f};
+        float[] rear = {NOTCH,0,.015f}, tip = {TIP,0,.015f};
         for (int i = 0; i < MID.length; i++) {
             int j = (i+1) % MID.length;
             float finish = i == 0 ? 1f : 0f;
@@ -87,15 +92,14 @@ final class PoseArrow {
         for(float[] p:new float[][]{a,b,c}) mesh.put(p).put(nx/length).put(ny/length).put(nz/length).put(finish);
     }
 
-    void draw(float[] pose, TravelHeading heading, float[] vp, float[] view, float projectionY, int height, float density) {
+    void draw(float[] pose, TravelHeading heading, float[] vp, float[] view, float projectionY, int height, float trackPixels) {
         float clipW = vp[3]*pose[0] + vp[7]*pose[1] + vp[11]*pose[2] + vp[15];
         if (height <= 0 || projectionY <= 0 || clipW <= .001f) return;
         Matrix.setIdentityM(model,0);
         model[0] = heading.x();  model[1] = heading.y();
         model[4] = -heading.y(); model[5] = heading.x();
         model[12]=pose[0]; model[13]=pose[1]; model[14]=pose[2];
-        float targetPixels=Math.min(48*density,.17f*height);
-        float scale=targetPixels * (2*clipW/(projectionY*height)) / SPAN;
+        float scale = scaleForStroke(trackPixels) * (2 * clipW / (projectionY * height));
         Matrix.scaleM(model,0,scale,scale,scale);
         Matrix.multiplyMM(mvp,0,vp,0,model,0);
         Matrix.multiplyMM(mv,0,view,0,model,0);

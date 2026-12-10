@@ -26,7 +26,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private final PoseArrow poseArrow = new PoseArrow();
     private final FloatBuffer marker = buffer(12 * 3);
     private final float[] identity = new float[16], p0 = new float[4];
-    private final float density;
+    private final float density, recentTrackPixels;
     private float fixedHeight, floorZ;
     private boolean floorMeasured;
     private int nextFloorSample = 500;
@@ -81,6 +81,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     MapView(Context ctx) {
         super(ctx);
         density = getResources().getDisplayMetrics().density;
+        recentTrackPixels = 3.2f * density;
         Matrix.setIdentityM(identity, 0);
         setEGLContextClientVersion(2);
         setPreserveEGLContextOnPause(true);
@@ -553,7 +554,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         glDisableVertexAttribArray(coord);
         if (poses > 0 && travelHeading.known()) {
             poseArrow.draw(last, travelHeading, vp, view, camera == Camera.PLAN ? planProjection[5] : proj[5],
-                    getHeight(), density);
+                    getHeight(), recentTrackPixels);
         }
         boolean moving = easing || !fresh.isEmpty();
         if ((moving || (!savedScene && recentStart < poses) || now < returnUntil) && tickPending.compareAndSet(false,true)) {
@@ -582,7 +583,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
             glUniform3f(tint,.82f,.91f,.94f);
             glDrawArrays(GL_TRIANGLE_STRIP,2*returnStart,2*(returnEnd-returnStart+1));
         }
-        glUniform1f(stroke, 3.2f * density);
+        glUniform1f(stroke, recentTrackPixels);
         glUniform3f(tint, .97f, .985f, .99f);
         if (recentStart < poses) glDrawArrays(GL_TRIANGLE_STRIP, 2 * recentStart, 2 * (poses-recentStart));
         glDisableVertexAttribArray(tangentSide);
@@ -591,19 +592,20 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         // The hollow start marker stays legible at every zoom.
         glUniformMatrix4fv(transform, 1, false, identity, 0);
         if (project(trail.get(0), trail.get(1), trail.get(2), p0)) {
-            diamondRing(p0, 6 * density, 3 * density);
+            diamondRing(p0, 1.12f * recentTrackPixels, .55f * recentTrackPixels);
             glUniform3f(tint, 0.05f, 0.10f, 0.14f);
             draw(marker, 10, GL_TRIANGLE_STRIP, 0);
-            diamondRing(p0, 5 * density, 3.6f * density);
+            diamondRing(p0, recentTrackPixels, .66f * recentTrackPixels);
             glUniform3f(tint, .93f, .96f, .97f);
             draw(marker, 10, GL_TRIANGLE_STRIP, 0);
         }
         if (!travelHeading.known() && project(last[0], last[1], last[2], p0)) {
             // The scan has a position but has not moved far enough for a heading.
             marker.clear();
+            float radius = .40f * recentTrackPixels;
             for (int i = 0; i < 12; i++) {
                 double angle = 2 * Math.PI * i / 12;
-                vertex(p0, 4 * density * (float)Math.cos(angle), 4 * density * (float)Math.sin(angle));
+                vertex(p0, radius * (float)Math.cos(angle), radius * (float)Math.sin(angle));
             }
             marker.position(0);
             glUniform3f(tint, .24f, .94f, .78f);
