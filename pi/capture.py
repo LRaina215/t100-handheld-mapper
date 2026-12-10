@@ -135,6 +135,37 @@ def archive_path(scan_id):
     return folder / 'scan.zip' if not folder.is_symlink() else None
 
 
+def archive_etag(path, size):
+    # mark_ready already hashes the completed ZIP. Avoid a second full read on the Pi.
+    try:
+        state = json.loads((path.parent/'session.json').read_bytes())
+        if (isinstance(state, dict) and state.get('id') == path.parent.name
+                and state.get('state') == 'ready' and state.get('size') == size
+                and isinstance(state.get('sha256'), str) and re.fullmatch(r'[0-9a-f]{64}', state['sha256'])):
+            return '"' + state['sha256'] + '"'
+    except (OSError, ValueError):
+        pass  # Legacy archives without a recorded digest still support a full download.
+
+
+def archive_byte_span(value, size):
+    """Parse one byte range; return [start, stop), or None for an unsupported range type."""
+    unit, _, bounds = value.partition('=')
+    if unit.strip().lower() != 'bytes' or ',' in bounds:
+        return None
+    match = re.fullmatch(r'([0-9]*)-([0-9]*)', bounds.strip())
+    if not match or not any(match.groups()) or size == 0:
+        raise ValueError('Invalid byte range')
+    first, last = match.groups()
+    if first:
+        start = int(first)
+        stop = min(size, int(last) + 1) if last else size
+    else:
+        start, stop = max(0, size - int(last)), size
+    if start >= stop:
+        raise ValueError('Unsatisfiable byte range')
+    return start, stop
+
+
 def purge_deleted(folder):
     try:
         shutil.rmtree(folder)
@@ -637,6 +668,8 @@ class Capture:
 
 class Handler(BaseHTTPRequestHandler):
     def log_request(self, code='-', size='-'):
+        if code == 206:
+            size = self.download_range
         if self.path != '/status' or str(code) != '200':
             super().log_request(code, size)
 
@@ -728,16 +761,40 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({'error':'录包尚未就绪'}, 404)
             return
         with stream:
-            self.send_response(200)
+            size = os.fstat(stream.fileno()).st_size
+            etag = archive_etag(file, size)
+            requested = self.headers.get('Range')
+            validator = self.headers.get('If-Range')
+            span = None
+            if requested and (validator is None or validator == etag):
+                try:
+                    span = archive_byte_span(requested, size)
+                except ValueError:
+                    self.send_response(416)
+                    self.send_header('Content-Range', f'bytes */{size}')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+            start, stop = span if span is not None else (0, size)
+            stream.seek(start)
+            remaining = stop - start
+            self.download_range = f'bytes {start}-{stop-1}/{size}' if span is not None else None
+            self.send_response(206 if span is not None else 200)
             self.send_header('Content-Type', 'application/zip')
-            self.send_header('Content-Length', str(os.fstat(stream.fileno()).st_size))
+            self.send_header('Accept-Ranges', 'bytes')
+            if etag is not None:
+                self.send_header('ETag', etag)
+            if self.download_range is not None:
+                self.send_header('Content-Range', self.download_range)
+            self.send_header('Content-Length', str(remaining))
             self.end_headers()
             try:
-                while self.server.capture.transfer_allowed():
-                    chunk = stream.read(128*1024)
+                while remaining and self.server.capture.transfer_allowed():
+                    chunk = stream.read(min(remaining, 128*1024))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+                    remaining -= len(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
 

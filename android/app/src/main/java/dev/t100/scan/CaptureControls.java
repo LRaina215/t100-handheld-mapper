@@ -1,7 +1,6 @@
 package dev.t100.scan;
 
 import android.app.AlertDialog;
-import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
@@ -28,15 +27,12 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -54,11 +50,11 @@ final class CaptureControls {
     private final ExecutorService commands = Executors.newSingleThreadExecutor();
     private final ExecutorService transfers = Executors.newSingleThreadExecutor();
     private final ExecutorService views = Executors.newSingleThreadExecutor();
-    private final SharedPreferences saved;
+    private final SharedPreferences saved, requested;
     private String state = "offline", source = "", sessionId = "";
     private String transfer = "", transferId = "";
     private long retryAfter, nextHistoryPoll, viewRetryAfter;
-    private boolean loadingView, loadingReplays, loadingHistory, choosingRecordings, manualExport;
+    private boolean loadingView, loadingReplays, loadingHistory, choosingRecordings;
     private boolean visible, busy, downloading, commandPending;
     private final Runnable refresh = this::poll;
     private String gridTarget = "";
@@ -72,6 +68,7 @@ final class CaptureControls {
         this.replay = replay;
         this.label = label;
         saved = context.getSharedPreferences("scan_downloads", Context.MODE_PRIVATE);
+        requested = context.getSharedPreferences("scan_export_requests", Context.MODE_PRIVATE);
         action.setOnClickListener(v -> {
             if (active()) {
                 command("/stop", "{}");
@@ -137,19 +134,11 @@ final class CaptureControls {
                 main.post(() -> apply(result));
                 long now = System.currentTimeMillis();
                 String stage = result.optString("state");
-                if (autoExport() && ("ready".equals(stage) || "failed".equals(stage)) && now >= nextHistoryPoll) {
+                if ((autoExport() || !requested.getAll().isEmpty()) && now >= nextHistoryPoll
+                        && ("ready".equals(stage) || "failed".equals(stage) || "idle".equals(stage))) {
                     nextHistoryPoll = now + 12000;
                     JSONArray scans = json("/recordings", null).getJSONArray("recordings");
-                    main.post(() -> {
-                        if (!visible || !canAutoExport()) return;
-                        for (int i = scans.length() - 1; i >= 0; i--) {
-                            JSONObject scan = scans.optJSONObject(i);
-                            if (scan != null && !saved.contains(scan.optString("id"))) {
-                                download(scan);
-                                break;
-                            }
-                        }
-                    });
+                    main.post(() -> resumeExports(scans));
                 }
             } catch (Exception e) {
                 main.post(() -> setStatus("offline", "未连接树莓派，请检查热点 T100-Pi5-Test"));
@@ -194,8 +183,11 @@ final class CaptureControls {
         state = value;
         updateButtons();
         label.setTextColor(warning ? 0xffffba92 : 0xffe9f6f5);
-        boolean showTransfer = manualExport || ("ready".equals(state) && sessionId.equals(transferId) && !transfer.isEmpty());
-        label.setText(title + (showTransfer ? "\n" + transfer : ""));
+        boolean idle = "idle".equals(state) || "ready".equals(state) || "failed".equals(state);
+        boolean showTransfer = idle && !transfer.isEmpty() && (downloading || sessionId.equals(transferId));
+        String archive = downloading && !sessionId.equals(transferId) && transferId.length() >= 6
+                ? " · " + transferId.substring(transferId.length() - 6) : "";
+        label.setText(title + (showTransfer ? "\n" + transfer + archive : ""));
         refreshGrid();
     }
 
@@ -208,7 +200,7 @@ final class CaptureControls {
     }
 
     private boolean canStart() {
-        return !commandPending && !manualExport && ("idle".equals(state) || "ready".equals(state) || "failed".equals(state));
+        return !commandPending && ("idle".equals(state) || "ready".equals(state) || "failed".equals(state));
     }
 
     private void updateButtons() {
@@ -284,8 +276,6 @@ final class CaptureControls {
             if (!downloading && !local.isEmpty()) {
                 transferId = id;
                 transfer = "手机已保存 " + local;
-            } else if (local.isEmpty() && canAutoExport()) {
-                download(result);
             }
         }
         setStatus(stage, detail, warning);
@@ -402,9 +392,28 @@ final class CaptureControls {
         return saved.getBoolean(AUTO_EXPORT, true);
     }
 
-    private boolean canAutoExport() {
-        return autoExport() && !downloading && !choosingRecordings && !loadingHistory
-                && !commandPending && System.currentTimeMillis() >= retryAfter;
+    private void resumeExports(JSONArray scans) {
+        if (!visible || downloading || choosingRecordings || loadingHistory || !canStart()
+                || System.currentTimeMillis() < retryAfter) return;
+        boolean auto = autoExport();
+        JSONObject next = null;
+        int best = 3;
+        for (int i = scans.length() - 1; i >= 0; i--) {
+            JSONObject scan = scans.optJSONObject(i);
+            if (scan == null) continue;
+            String id = scan.optString("id");
+            int priority;
+            if (requested.contains(id)) priority = 0;
+            else if (!auto) continue;
+            else if (saved.contains(ArchiveDownload.PARTIAL + id)) priority = 1;
+            else if (!saved.contains(id)) priority = 2;
+            else continue;
+            if (priority < best) {
+                next = scan;
+                best = priority;
+            }
+        }
+        if (next != null) exportScans(Collections.singletonList(next), false);
     }
 
     private void showHistory() {
@@ -533,8 +542,16 @@ final class CaptureControls {
         commands.execute(() -> {
             try {
                 JSONObject result = json("/recordings/delete", "{\"ids\":" + ids + "}");
-                int deleted = result.getJSONArray("deleted").length();
-                int missing = result.getJSONArray("missing").length();
+                JSONArray removed = result.getJSONArray("deleted"), absent = result.getJSONArray("missing");
+                for (JSONArray idsRemoved : new JSONArray[]{removed, absent}) {
+                    for (int i = 0; i < idsRemoved.length(); i++) {
+                        String id = idsRemoved.getString(i);
+                        requested.edit().remove(id).apply();
+                        ArchiveDownload.discard(context, saved, id);
+                    }
+                }
+                int deleted = removed.length();
+                int missing = absent.length();
                 int failed = result.getJSONArray("failed").length();
                 int pending = result.getJSONArray("cleanup_pending").length();
                 String message = "已从 Pi 删除 " + deleted + " 份录包";
@@ -555,14 +572,14 @@ final class CaptureControls {
         });
     }
 
-    private void download(JSONObject scan) {
-        exportScans(Collections.singletonList(scan), false);
-    }
-
     private void exportScans(List<JSONObject> scans, boolean manual) {
         if (downloading || scans.isEmpty() || transfers.isShutdown()) return;
+        if (manual) {
+            SharedPreferences.Editor queue = requested.edit();
+            for (JSONObject scan : scans) queue.putBoolean(scan.optString("id"), true);
+            queue.apply();
+        }
         downloading = true;
-        manualExport = manual;
         transferId = scans.get(0).optString("id");
         transfer = "正在导出录包";
         updateButtons();
@@ -578,31 +595,39 @@ final class CaptureControls {
                 });
                 try {
                     if (!id.matches("\\d{8}-\\d{6}-[0-9a-f]{6}")) throw new IOException("Invalid archive ID");
-                    if (manual && !recordedCopy(scan).isEmpty()) {
-                        existing++;
-                        continue;
+                    String location;
+                    synchronized (ArchiveDownload.class) {
+                        if (!saved.contains(ArchiveDownload.PARTIAL + id) && !recordedCopy(scan).isEmpty()) {
+                            requested.edit().remove(id).apply();
+                            existing++;
+                            continue;
+                        }
+                        location = ArchiveDownload.save(context, saved, id, scan.getLong("size"),
+                                scan.optString("sha256"), this::connect, (received, total, resumed) -> {
+                                    String label = resumed ? "正在续传录包" : progress;
+                                    int percent = (int)(100.0 * received / total);
+                                    main.post(() -> transfer = label + "  " + percent + "%");
+                                });
+                        requested.edit().remove(id).apply();
                     }
-                    String location = copyArchive(id, scan.getLong("size"), scan.optString("sha256"), progress);
-                    saved.edit().putString(id, location).apply();
                     exported++;
                     main.post(() -> transfer = "手机已保存 " + location);
                 } catch (Exception e) {
                     failed++;
                     main.post(() -> {
-                        transfer = "导出未完成 · Pi 上仍有录包";
+                        transfer = "导出未完成 · 连接恢复且 Pi 空闲时重试";
                         retryAfter = System.currentTimeMillis() + 10000;
                     });
                 }
             }
             String message = "已导出 " + exported + " 份录包到手机 Download/T100";
             if (existing > 0) message += "\n" + existing + " 份已在手机中";
-            if (failed > 0) message += "\n" + failed + " 份导出失败，可重新勾选后重试";
+            if (failed > 0) message += "\n" + failed + " 份未完成，连接恢复且 Pi 空闲时自动重试";
             String summary = message;
             main.post(() -> {
                 downloading = false;
-                manualExport = false;
                 updateButtons();
-                if (manual) notice(summary);
+                if (manual && !active() && !"saving".equals(state)) notice(summary);
             });
         });
     }
@@ -621,7 +646,7 @@ final class CaptureControls {
                 MediaStore.MediaColumns.DISPLAY_NAME + " = ? AND " + MediaStore.MediaColumns.RELATIVE_PATH
                         + " = ? AND " + MediaStore.MediaColumns.IS_PENDING + " = 0 AND "
                         + MediaStore.MediaColumns.SIZE + " = ?",
-                new String[]{"T100-" + id + ".zip", DOWNLOAD_FOLDER, Long.toString(expected)}, null)) {
+                new String[]{new File(location).getName(), DOWNLOAD_FOLDER, Long.toString(expected)}, null)) {
             return cursor != null && cursor.moveToFirst() ? location : "";
         } catch (RuntimeException e) {
             return "";
@@ -631,83 +656,6 @@ final class CaptureControls {
     private void notice(String message) {
         if (visible) new AlertDialog.Builder(context).setMessage(message)
                 .setPositiveButton("知道了", null).show();
-    }
-
-    private String copyArchive(String id, long expected, String checksum, String progress) throws IOException {
-        String name = "T100-" + id + ".zip";
-        HttpURLConnection c = connect("/download/"+id);
-        Uri pending = null;
-        File partial = null;
-        try {
-            if (c.getResponseCode() != 200 || c.getContentLengthLong() != expected || expected <= 0)
-                throw new IOException("Archive unavailable");
-            if (Build.VERSION.SDK_INT >= 29) {
-                ContentValues row = new ContentValues();
-                row.put(MediaStore.Downloads.DISPLAY_NAME, name);
-                row.put(MediaStore.Downloads.MIME_TYPE, "application/zip");
-                row.put(MediaStore.Downloads.RELATIVE_PATH, DOWNLOAD_FOLDER);
-                row.put(MediaStore.Downloads.IS_PENDING, 1);
-                pending = context.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, row);
-                if (pending == null) throw new IOException("Cannot open Downloads");
-                try (OutputStream out = context.getContentResolver().openOutputStream(pending)) {
-                    if (out == null) throw new IOException("Cannot write Downloads");
-                    copy(c, out, expected, checksum, progress);
-                }
-                ContentValues complete = new ContentValues();
-                complete.put(MediaStore.Downloads.IS_PENDING, 0);
-                if (context.getContentResolver().update(pending, complete, null, null) != 1)
-                    throw new IOException("Cannot publish download");
-                pending = null;
-                return "Download/T100/" + name;
-            }
-            File dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-            if (dir == null) throw new IOException("Downloads not available");
-            partial = new File(dir, name+".part");
-            try (OutputStream out = new FileOutputStream(partial)) { copy(c, out, expected, checksum, progress); }
-            File done = new File(dir, name);
-            if (!partial.renameTo(done)) throw new IOException("Cannot publish download");
-            partial = null;
-            return done.getAbsolutePath();
-        } finally {
-            c.disconnect();
-            if (pending != null) context.getContentResolver().delete(pending, null, null);
-            if (partial != null) partial.delete();
-        }
-    }
-
-    private void copy(HttpURLConnection connection, OutputStream out, long expected, String checksum, String progress) throws IOException {
-        MessageDigest digest = null;
-        if (!checksum.isEmpty()) {
-            try {
-                digest = MessageDigest.getInstance("SHA-256");
-            } catch (NoSuchAlgorithmException e) {
-                throw new IOException("SHA-256 unavailable", e);
-            }
-        }
-        long received = 0;
-        int lastPercent = -1;
-        try (InputStream in = connection.getInputStream()) {
-            byte[] buffer = new byte[128*1024];
-            for (int n; (n = in.read(buffer)) != -1; ) {
-                out.write(buffer, 0, n);
-                if (digest != null) digest.update(buffer,0,n);
-                received += n;
-                int percent = (int)(100.0 * received / expected);
-                if (percent != lastPercent && percent % 5 == 0) {
-                    main.post(() -> transfer = progress + "  " + percent + "%");
-                    lastPercent = percent;
-                }
-            }
-        }
-        if (received != expected) throw new IOException("Incomplete download");
-        if (digest != null) {
-            StringBuilder hex = new StringBuilder(64);
-            for (byte b : digest.digest()) {
-                hex.append(Character.forDigit((b & 0xff) >>> 4,16));
-                hex.append(Character.forDigit(b & 0xf,16));
-            }
-            if (!checksum.contentEquals(hex)) throw new IOException("Archive checksum mismatch");
-        }
     }
 
     private HttpURLConnection connect(String path) throws IOException {
