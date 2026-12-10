@@ -16,9 +16,6 @@ import json
 import sys
 
 import numpy as np
-import rosbag2_py
-from rclpy.serialization import deserialize_message
-from rosidl_runtime_py.utilities import get_message
 
 PF = {1: "i1", 2: "u1", 3: "<i2", 4: "<u2", 5: "<i4", 6: "<u4", 7: "<f4", 8: "<f8"}  # PointField datatype
 BITS = 21  # per axis in the voxel key: +-2^20 voxels (+-104 km at 0.1 m)
@@ -72,6 +69,10 @@ def write_pcd(path, pts, t0, frame=None):
 
 
 def main():
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+
     ap = argparse.ArgumentParser(description="FAST-LIO walk bag -> map.pcd + trajectory.csv")
     ap.add_argument("bag")
     ap.add_argument("pcd")

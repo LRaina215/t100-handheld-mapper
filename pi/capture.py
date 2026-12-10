@@ -33,6 +33,7 @@ ID = re.compile(r'\d{8}-\d{6}-[0-9a-f]{6}')
 MIN_FREE = 1024**3
 MAP_VOXEL_M = 0.05
 STILL_SECONDS = 3
+GRID_FILES = ('map.pgm', 'map.yaml', 'grid.json')
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,14 @@ def child(folder, name, *cmd):
     with (folder / f'{name}.log').open('ab') as log:
         return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                 start_new_session=True)
+
+
+def grid_worker(folder, mode):
+    args = ['python3', str(Path(__file__).with_name('grid.py')), mode, str(folder)]
+    for variable, option in [('T100_GRID_HEIGHT', '--height'), ('T100_GRID_RESOLUTION', '--resolution')]:
+        if os.environ.get(variable):
+            args.extend([option, os.environ[variable]])
+    return child(folder, 'grid', 'nice', '-n', '5', *args)
 
 
 def stop(proc):
@@ -168,6 +177,7 @@ class Capture:
         self.health = health
         self.hold_started = None
         self.playback = None
+        self.replay_grid = None
         previous = list(persisted_states())
         if previous:
             self.session = previous[-1]
@@ -195,7 +205,7 @@ class Capture:
                         with ZipFile(archive) as saved:
                             if saved.testzip() is not None:
                                 raise BadZipFile('archive verification failed')
-                        self.mark_ready(archive, report['map'], report['topics'], '已恢复上次扫描')
+                        self.mark_ready(archive, report['map'], report['topics'], '已恢复上次扫描', report.get('grid', False))
                         continue
                     except (BadZipFile, KeyError, OSError, ValueError):
                         # Keep the previous archive until a new one can be written in full.
@@ -286,12 +296,15 @@ class Capture:
         return [{'source': key, 'title': item.title, 'seconds': item.seconds} for key, item in choices.items()]
 
     def play_saved(self, replay, record, has_poses):
-        player = mapper = None
+        player = mapper = grid = None
         issue = ''
         try:
             with tempfile.TemporaryDirectory(prefix='t100-replay-') as temp:
                 folder = Path(temp)
                 try:
+                    grid = grid_worker(folder, '--live')
+                    with self.lock:
+                        self.replay_grid = folder
                     if not has_poses:
                         mapper = self.fast_lio(folder, True)
                     topics = TOPICS if has_poses else TOPICS[:2]
@@ -312,12 +325,23 @@ class Capture:
                 finally:
                     stop(player)
                     stop(mapper)
+                    stop(grid)
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             issue = str(exc)
         finally:
             with self.lock:
                 self.playback = None
+                self.replay_grid = None
                 self.session = dict(record, detail=issue or '实扫录包回放已结束')
+
+    def grid_path(self, scan_id):
+        with self.lock:
+            if self.playback and self.playback['id'] == scan_id:
+                return self.replay_grid / 'live-grid.png' if self.replay_grid else None
+        folder = SCANS / scan_id
+        if folder.is_symlink():
+            return None
+        return folder / 'live-grid.png'
 
     @staticmethod
     def fast_lio(folder, simulated):
@@ -406,7 +430,7 @@ class Capture:
             return self.public()
 
     def run(self, folder, source, host):
-        recorder = mapper = input_proc = None
+        recorder = mapper = input_proc = grid = None
         reason = ''
         interruptions = set()
         replay = REPLAYS.get(source)
@@ -424,6 +448,7 @@ class Capture:
                     raise RuntimeError('T100 全周扫描初始化失败，请检查 Pi 的雷达日志')
                 if self.cancel.is_set():
                     raise RuntimeError('扫描已在启动阶段取消')
+                grid = grid_worker(folder, '--live')
             if replay is not None and replay.frontend == 'KISS-ICP':
                 mapper = child(folder, 'slam', str(ROOT/'public/tools/venv/bin/python'),
                                str(Path(__file__).with_name('kiss_ros_preview.py')), '--voxel', '1.0')
@@ -520,13 +545,17 @@ class Capture:
             time.sleep(0.8)
             stop(mapper)
             stop(recorder)
+            stop(grid)
         self.finalize(folder, source, reason)
 
-    def mark_ready(self, archive, has_map, counts, reason):
+    def mark_ready(self, archive, has_map, counts, reason, has_grid=False):
         with archive.open('rb') as stream:
             checksum = file_digest(stream, 'sha256').hexdigest()
-        self.set(state='ready', size=archive.stat().st_size, sha256=checksum, map=has_map, topics=counts,
-                 detail=reason or ('录包和 PCD 已保存' if has_map else '已保存原始录包，未生成 PCD'))
+        detail = '录包和 PCD 已保存' if has_map else '已保存原始录包，未生成 PCD'
+        if has_grid:
+            detail = '录包、PCD 和二维地图已保存'
+        self.set(state='ready', size=archive.stat().st_size, sha256=checksum, map=has_map,
+                 grid=has_grid, topics=counts, detail=reason or detail)
 
     def finalize(self, folder, source, reason):
         stage = folder/'scan.zip.part'
@@ -552,10 +581,19 @@ class Capture:
                                                        ('map.pcd','map-stats.json','trajectory.csv'))
                 if source == 'live' and not has_map:
                     reason = ' · '.join(filter(None, [reason, '已保留原始录包，重力对齐地图未生成']))
+            has_grid = False
+            if source == 'live' and has_map:
+                self.set(detail='正在按最终调平方向保存二维图')
+                grid = grid_worker(folder, '--finalize')
+                has_grid = grid.wait() == 0 and all((folder/name).is_file() for name in GRID_FILES)
+                if not has_grid:
+                    reason = ' · '.join(filter(None, [reason, '二维图未生成，PCD 和录包已保留']))
+            if not has_grid:
+                (folder/'live-grid.png').unlink(missing_ok=True)
             self.set(detail=reason or '正在打包，完成后手机会自动下载')
             report = {'id': folder.name, 'source': source, 'topics': counts,
                       'frontend': self.session.get('frontend', 'FAST-LIO'),
-                      'map': has_map, 'note': reason}
+                      'map': has_map, 'grid': has_grid, 'note': reason}
             if self.session.get('replay_title'):
                 report.update(replay_title=self.session['replay_title'],
                               replay_duration_s=self.session['replay_duration_s'])
@@ -576,6 +614,8 @@ class Capture:
             package_files.append((folder/'scan.json', 'scan.json'))
             if has_map:
                 package_files.extend((folder/name, name) for name in ('map.pcd', 'trajectory.csv'))
+            if has_grid:
+                package_files.extend((folder/name, name) for name in GRID_FILES)
             if free_bytes() < MIN_FREE // 4 + sum(path.stat().st_size for path, _ in package_files):
                 raise RuntimeError('空间不足以打包，原始录包保留在树莓派')
             with ZipFile(stage, 'w', ZIP_STORED, allowZip64=True) as z:
@@ -585,7 +625,7 @@ class Capture:
                 os.fsync(stream.fileno())
             stage.replace(archive)
             fsync_directory(folder)
-            self.mark_ready(archive, has_map, counts, reason)
+            self.mark_ready(archive, has_map, counts, reason, has_grid)
         except (RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             try:
                 stage.unlink(missing_ok=True)
@@ -643,6 +683,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/recordings':
             self.reply({'recordings': self.server.capture.recordings()})
+            return
+        grid = re.fullmatch(r'/grid/(' + ID.pattern + r')\.png', self.path)
+        if grid:
+            path = self.server.capture.grid_path(grid.group(1))
+            try:
+                if not path or path.is_symlink():
+                    raise FileNotFoundError()
+                data = path.read_bytes()
+            except FileNotFoundError:
+                self.reply({'error':'本次扫描暂无二维图'}, 404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         view = re.fullmatch(r'/view/(' + ID.pattern + ')', self.path)
         if view:

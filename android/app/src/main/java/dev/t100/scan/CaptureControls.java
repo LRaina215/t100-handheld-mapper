@@ -5,6 +5,8 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -13,6 +15,7 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
@@ -58,6 +61,9 @@ final class CaptureControls {
     private boolean loadingView, loadingReplays, loadingHistory, choosingRecordings, manualExport;
     private boolean visible, busy, downloading, commandPending;
     private final Runnable refresh = this::poll;
+    private String gridTarget = "";
+    private long nextGridRead;
+    private boolean gridLoading, gotFinalGrid;
 
     CaptureControls(ScanActivity context, TextView action, TextView replay, TextView history, TextView label) {
         this.context = context;
@@ -189,6 +195,7 @@ final class CaptureControls {
         label.setTextColor(warning ? 0xffffba92 : 0xffe9f6f5);
         boolean showTransfer = manualExport || ("ready".equals(state) && sessionId.equals(transferId) && !transfer.isEmpty());
         label.setText(title + (showTransfer ? "\n" + transfer : ""));
+        refreshGrid();
     }
 
     private boolean active() {
@@ -294,6 +301,77 @@ final class CaptureControls {
             } finally {
                 main.post(() -> loadingView = false);
             }
+        });
+    }
+
+    void refreshGrid() {
+        boolean savedReplay = source.startsWith("saved-");
+        String id = "live".equals(source) || savedReplay ? sessionId : "";
+        if (!id.equals(gridTarget)) {
+            gridTarget = id;
+            nextGridRead = 0;
+            gotFinalGrid = false;
+            context.clearGrid();
+            context.setGridStatus("正在等待本次扫描的二维栅格");
+        }
+        if (!context.viewingGrid() || !visible) return;
+        if ("offline".equals(state)) {
+            context.setGridStatus("二维栅格 · 等待连接树莓派");
+            return;
+        }
+        if (id.isEmpty()) {
+            context.setGridStatus(active() ? "此回放没有二维栅格" : "开始实扫后显示二维栅格");
+            return;
+        }
+        if (gotFinalGrid) {
+            context.setGridStatus("已保存栅格　白 空闲 · 黑 障碍 · 灰 未知");
+            return;
+        }
+        boolean finished = "ready".equals(state) || savedReplay;
+        if (gridLoading || views.isShutdown() || SystemClock.elapsedRealtime() < nextGridRead) return;
+        gridLoading = true;
+        views.execute(() -> {
+            Bitmap bitmap = null;
+            String message = null;
+            try {
+                HttpURLConnection c = connect("/grid/" + Uri.encode(id) + ".png");
+                try {
+                    c.setUseCaches(false);
+                    int code = c.getResponseCode();
+                    if (code == 404) {
+                        message = finished ? "此录包没有二维栅格" : "等待 Pi 生成二维栅格";
+                    } else if (code == 200) {
+                        try (InputStream in = c.getInputStream()) {
+                            BitmapFactory.Options options = new BitmapFactory.Options();
+                            options.inPreferredConfig = Bitmap.Config.RGB_565;
+                            bitmap = BitmapFactory.decodeStream(in, null, options);
+                            if (bitmap == null) throw new IOException("Invalid grid image");
+                        }
+                    } else {
+                        throw new IOException("Grid HTTP " + code);
+                    }
+                } finally { c.disconnect(); }
+            } catch (IOException e) {
+                message = "二维栅格暂时未更新";
+            }
+            final Bitmap image = bitmap;
+            final String info = message;
+            main.post(() -> {
+                gridLoading = false;
+                if (!visible || !gridTarget.equals(id) || "offline".equals(state)) return;
+                if (!finished && ("ready".equals(state) || source.startsWith("saved-"))) {
+                    nextGridRead = 0;
+                    refreshGrid();
+                    return;
+                }
+                if (image != null) {
+                    context.showGrid(image, finished);
+                    gotFinalGrid = finished;
+                } else {
+                    context.setGridStatus(info);
+                }
+                nextGridRead = SystemClock.elapsedRealtime() + (finished ? 10000 : 1800);
+            });
         });
     }
 

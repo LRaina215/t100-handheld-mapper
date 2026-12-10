@@ -27,3 +27,5 @@ python3.12 -m venv .venv
 ZIP 旁会生成同名加 `-offline` 的目录，包含 `candidate-map.pcd`、`trajectory.csv` 和 `reconstruction.json`。默认用手持室内配置重跑 KISS-ICP，按固定 20 cm 体素为每格保留一个点。通过定位验收的候选 PCD 才用于导航。`--map-voxel 0.05` 可以额外导出 5 cm 离线详图，可搭配 `--output` 指定新目录。手机现场查看的是 Pi 生成的预览图。
 
 工具会按超过 0.5 秒的雷达帧时间缺口分段导出。每段使用自己的坐标原点。要合并这些段，先校验它们的几何对齐。自动回环和位姿图优化目前是独立的 Ubuntu/WSL 验证流程，日常离线重建通过 `Rebuild-Map.cmd` 或 Python 命令完成。
+
+如需利用重访位置修正 Pi 的 FAST-LIO2 轨迹，并重新生成对应的三维与二维地图，参见[从手持仪的 ZIP 在电脑上做回环](../../docs/离线回环.md)。

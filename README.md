@@ -1,6 +1,6 @@
 # T100 手持激光雷达建图仪
 
-这是一台可以独立工作的手持三维建图仪。树莓派 5 从农机版 T100 MID-360 读取点云和内置 IMU，在本地运行 FAST-LIO2。操作者用 Android 手机看扫描覆盖、开始和结束采集，扫完可取走一张竖直方向已经校正的点云地图、同坐标系的轨迹和原始录包。
+这是一台可以独立工作的手持建图仪。树莓派 5 从农机版 T100 MID-360 读取点云和内置 IMU，在本地运行 FAST-LIO2。操作者在 Android 手机上切换三维点云和二维栅格观察扫描覆盖。停止实扫后，Pi 将重力调平的 PCD、同坐标系的二维地图、轨迹和原始录包一起打包，手机直接取走 ZIP。
 
 ## 系统架构
 
@@ -11,6 +11,8 @@ flowchart TD
     driver -->|原始观测| bag["ROS 2 录包"]
     lio -->|配准点云、位姿| bag
     lio --> preview["Pi · 实时预览"]
+    lio --> grid["Pi · 5 cm 二维栅格"]
+    grid -->|实时二维预览| phone
     preview -->|TCP 31881| phone["Android 手机"]
     phone -->|HTTP 31882 · 开始与停止| control["Pi · 采集服务"]
     control -.->|管理采集进程| driver
@@ -33,10 +35,14 @@ Pi 有两条独立的网络连接。有线口 `eth0`（`192.168.1.21`）直连�
 | --- | --- |
 | `map.pcd` | 供三维重定位使用的地图，单位为米。每点含 `x y z intensity t`，其中 `t` 是相对首帧的秒数。实扫从 5 cm 体素开始选点，为控制内存和点数，较大地图会自动增大体素。 |
 | `trajectory.csv` | 与 PCD 对齐的机体轨迹，每行含时间、位置和姿态四元数 `qx qy qz qw`。 |
+| `map.yaml`、`map.pgm` | 二维地图。解压在同一目录，地图加载器打开 `map.yaml` 即可。YAML 中的原点将栅格对齐到 PCD 的 `map`。 |
+| `grid.json` | 本次二维图使用的分辨率、净高、地面估计和生成统计。 |
 | `bag/` | 可重新处理的 ROS 2 录包。包含原始 `/livox/lidar`、`/livox/imu`，也包含建图输出 `/cloud_registered` 和 `/Odometry`。 |
 | `scan.json` | 当次采集与导出信息。用录包另做二维栅格时，将 `map_preview.frame.T_map_from_camera_init` 同时用于配准点云和对应位姿，即可沿用 PCD 的坐标系。 |
 
-如需二维占据图，可以在电脑上用完整 ZIP 离线生成 OctoMap 和同坐标系的 PGM/YAML，按实测地面高度选择投影范围。[OctoMap 使用说明](tools/octomap/README.md)
+**二维图在 Pi 上生成。** 实扫期间，手机的二维视图随观测更新。停扫时 Pi 用录包中的逐帧配准点云和最终的调平变换生成交付图。默认每格 5 cm，净高按离当地地面 25 cm 判断。这个净高取自 RMUL 2027 规则手册图 3‑8 中隧道板下的标称尺寸。白色表示观测支持通行，黑色表示这一高度内有障碍，灰色表示证据不足。二维净高只影响栅格，PCD 仍包含顶部结构。[官方规则手册，第 25 页](https://bbs.robomaster.com/wiki/20204847/1969150)
+
+电脑用于可选的后处理。如果绕一圈回到同一面墙时，两遍点云出现错位，可以从完整 ZIP 检查重访、修正轨迹，再用同一条轨迹重建 PCD 和二维图。需要三维占据树时也可以从 ZIP 离线生成 OctoMap。[从 ZIP 做离线回环](docs/离线回环.md) · [OctoMap 使用说明](tools/octomap/README.md)
 
 ## 从零部署
 
