@@ -34,6 +34,10 @@ public final class ScanActivity extends Activity {
     private final Handler main=new Handler(Looper.getMainLooper());
     private MapView map;
     private GridPreview grid;
+    private LinearLayout gridPanel;
+    private TextView gridCaption, roof, follow, plan;
+    private boolean gridExpanded, hasGrid;
+    private FrameLayout.LayoutParams miniLayout;
     private String gridStatus = "等待二维栅格";
     private TextView status;
     private CaptureControls capture;
@@ -45,7 +49,7 @@ public final class ScanActivity extends Activity {
     private volatile Socket active;
     private Thread reader;
     private final Runnable refresh=new Runnable(){public void run(){
-        if (viewingGrid()) {
+        if (gridExpanded) {
             status.setText(gridStatus);
             main.postDelayed(this,400);
             return;
@@ -77,13 +81,32 @@ public final class ScanActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(5894);
         FrameLayout root=new FrameLayout(this); map=new MapView(this);root.addView(map);
         grid = new GridPreview(this);
-        grid.setVisibility(View.GONE);
-        root.addView(grid);
+        gridPanel = new LinearLayout(this);
+        gridPanel.setOrientation(LinearLayout.VERTICAL);
+        gridPanel.setBackground(panel());
+        gridPanel.setClipToOutline(true);
+        gridPanel.setElevation(dp(2));
+        gridCaption = new TextView(this);
+        gridCaption.setGravity(Gravity.CENTER_VERTICAL);
+        gridCaption.setText("二维地图　放大 ↗");
+        gridCaption.setTextSize(12);
+        gridCaption.setTextColor(0xffe9f6f5);
+        gridCaption.setPadding(dp(8), 0, dp(8), 0);
+        gridPanel.addView(gridCaption, new LinearLayout.LayoutParams(-1, dp(24)));
+        gridPanel.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1));
+        gridPanel.setContentDescription("放大二维小地图");
+        gridPanel.setOnClickListener(v -> setGridExpanded(true));
+        gridPanel.setVisibility(View.GONE);
+        miniLayout = new FrameLayout.LayoutParams(dp(158), dp(124), Gravity.TOP | Gravity.RIGHT);
+        root.addView(gridPanel, miniLayout);
         status=label("正在连接",14);
         status.setSingleLine(true);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout controls=new LinearLayout(this);
-        TextView roof=label("显示顶部",14), fit=label("全图",14), plan=label("地图视图 ▾",14), follow=label("近景跟随",14);
+        roof=label("显示顶部",14);
+        TextView fit=label("全图",14);
+        plan=label("地图视图 ▾",14);
+        follow=label("近景跟随",14);
         roof.setOnClickListener(v -> {
             boolean hidden = roof.isSelected();
             roof.setSelected(!hidden);
@@ -91,25 +114,23 @@ public final class ScanActivity extends Activity {
             map.setHideRoof(hidden);
         });
         plan.setOnClickListener(v -> {
+            if (gridExpanded) {
+                setGridExpanded(false);
+                return;
+            }
             PopupMenu menu = new PopupMenu(this, plan);
             menu.getMenu().add(0, 1, 0, "三维点云");
             menu.getMenu().add(0, 2, 1, "轨迹俯视");
             menu.getMenu().add(0, 3, 2, "二维栅格");
             menu.setOnMenuItemClickListener(choice -> {
-                boolean wasGrid = viewingGrid();
-                boolean twoD = choice.getItemId() == 3;
-                grid.setVisibility(twoD ? View.VISIBLE : View.GONE);
-                roof.setVisibility(twoD ? View.GONE : View.VISIBLE);
-                follow.setVisibility(twoD ? View.GONE : View.VISIBLE);
-                plan.setText(twoD ? "二维栅格 ▾" : "地图视图 ▾");
-                if (choice.getItemId() == 2) map.planView();
-                if (choice.getItemId() == 1 && !wasGrid) map.overview();
-                if (twoD) capture.refreshGrid();
+                if (choice.getItemId() == 3) setGridExpanded(true);
+                else if (choice.getItemId() == 2) map.planView();
+                else map.overview();
                 return true;
             });
             menu.show();
         });
-        fit.setOnClickListener(v -> { if (viewingGrid()) grid.fit(); else map.overview(); });
+        fit.setOnClickListener(v -> { if (gridExpanded) grid.fit(); else map.overview(); });
         follow.setOnClickListener(v->map.followPose());
         controls.addView(roof);LinearLayout.LayoutParams item=new LinearLayout.LayoutParams(-2,-2);item.leftMargin=dp(7);controls.addView(fit,item);controls.addView(plan,item);controls.addView(follow,item);
         FrameLayout.LayoutParams bottom=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);
@@ -134,6 +155,15 @@ public final class ScanActivity extends Activity {
         activity.setMaxWidth(dp(350));
         activityCorner.setMargins(dp(16),0,0,dp(12));
         root.addView(activity,activityCorner);
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int width = Math.min(dp(180), root.getWidth() / 4);
+            int topMargin = topBar.getBottom() + dp(8);
+            int height = Math.max(1, Math.min(width * 4 / 5, controls.getTop() - dp(8) - topMargin));
+            if (miniLayout.width == width && miniLayout.height == height && miniLayout.topMargin == topMargin) return;
+            miniLayout = new FrameLayout.LayoutParams(width, height, Gravity.TOP | Gravity.RIGHT);
+            miniLayout.setMargins(0,topMargin,dp(16),0);
+            if (!gridExpanded) gridPanel.setLayoutParams(miniLayout);
+        });
         capture=new CaptureControls(this,scan,replay,history,activity);
         setContentView(root);
     }
@@ -150,20 +180,44 @@ public final class ScanActivity extends Activity {
     }
     @Override protected void onDestroy(){ capture.destroy(); super.onDestroy(); }
 
-    boolean viewingGrid() { return grid.getVisibility() == View.VISIBLE; }
+    private void setGridExpanded(boolean expanded) {
+        if (gridExpanded == expanded) return;
+        gridExpanded = expanded;
+        grid.fit();
+        grid.setExpanded(expanded);
+        gridPanel.setElevation(expanded ? 0 : dp(2));
+        gridPanel.setClickable(!expanded);
+        gridPanel.setContentDescription(expanded ? null : "放大二维小地图");
+        gridPanel.setLayoutParams(expanded ? new FrameLayout.LayoutParams(-1, -1) : miniLayout);
+        gridCaption.setVisibility(expanded ? View.GONE : View.VISIBLE);
+        gridPanel.setVisibility(expanded || hasGrid ? View.VISIBLE : View.GONE);
+        roof.setVisibility(expanded ? View.GONE : View.VISIBLE);
+        follow.setVisibility(expanded ? View.GONE : View.VISIBLE);
+        plan.setText(expanded ? "收起小地图" : "地图视图 ▾");
+        if (expanded) status.setText(gridStatus);
+    }
+
+    @Override public void onBackPressed() {
+        if (gridExpanded) setGridExpanded(false);
+        else super.onBackPressed();
+    }
 
     void clearGrid() {
+        hasGrid = false;
         grid.fit();
         grid.setBitmap(null);
+        if (!gridExpanded) gridPanel.setVisibility(View.GONE);
     }
 
     void setGridStatus(String message) {
         gridStatus = message;
-        if (viewingGrid()) status.setText(message);
+        if (gridExpanded) status.setText(message);
     }
 
     void showGrid(Bitmap bitmap, boolean finished) {
+        hasGrid = true;
         grid.setBitmap(bitmap);
+        gridPanel.setVisibility(View.VISIBLE);
         setGridStatus((finished ? "已保存栅格" : "实时栅格") + "　白 空闲 · 黑 障碍 · 灰 未知");
     }
 

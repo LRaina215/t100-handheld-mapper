@@ -63,7 +63,8 @@ final class CaptureControls {
     private final Runnable refresh = this::poll;
     private String gridTarget = "";
     private long nextGridRead;
-    private boolean gridLoading, gotFinalGrid;
+    private boolean gridLoading;
+    private String finalGridStatus;
 
     CaptureControls(ScanActivity context, TextView action, TextView replay, TextView history, TextView label) {
         this.context = context;
@@ -307,14 +308,15 @@ final class CaptureControls {
     void refreshGrid() {
         boolean savedReplay = source.startsWith("saved-");
         String id = "live".equals(source) || savedReplay ? sessionId : "";
-        if (!id.equals(gridTarget)) {
-            gridTarget = id;
+        String target = id.isEmpty() ? "" : source + "/" + id;
+        if (!target.equals(gridTarget)) {
+            gridTarget = target;
             nextGridRead = 0;
-            gotFinalGrid = false;
+            finalGridStatus = null;
             context.clearGrid();
             context.setGridStatus("正在等待本次扫描的二维栅格");
         }
-        if (!context.viewingGrid() || !visible) return;
+        if (!visible) return;
         if ("offline".equals(state)) {
             context.setGridStatus("二维栅格 · 等待连接树莓派");
             return;
@@ -323,22 +325,24 @@ final class CaptureControls {
             context.setGridStatus(active() ? "此回放没有二维栅格" : "开始实扫后显示二维栅格");
             return;
         }
-        if (gotFinalGrid) {
-            context.setGridStatus("已保存栅格　白 空闲 · 黑 障碍 · 灰 未知");
+        if (finalGridStatus != null) {
+            context.setGridStatus(finalGridStatus);
             return;
         }
-        boolean finished = "ready".equals(state) || savedReplay;
+        boolean finished = "ready".equals(state);
         if (gridLoading || views.isShutdown() || SystemClock.elapsedRealtime() < nextGridRead) return;
         gridLoading = true;
         views.execute(() -> {
             Bitmap bitmap = null;
             String message = null;
+            boolean missing = false;
             try {
                 HttpURLConnection c = connect("/grid/" + Uri.encode(id) + ".png");
                 try {
                     c.setUseCaches(false);
                     int code = c.getResponseCode();
                     if (code == 404) {
+                        missing = true;
                         message = finished ? "此录包没有二维栅格" : "等待 Pi 生成二维栅格";
                     } else if (code == 200) {
                         try (InputStream in = c.getInputStream()) {
@@ -356,18 +360,23 @@ final class CaptureControls {
             }
             final Bitmap image = bitmap;
             final String info = message;
+            final boolean finalMissing = finished && missing;
             main.post(() -> {
                 gridLoading = false;
-                if (!visible || !gridTarget.equals(id) || "offline".equals(state)) return;
-                if (!finished && ("ready".equals(state) || source.startsWith("saved-"))) {
+                if (!visible || !gridTarget.equals(target) || "offline".equals(state)) return;
+                if (!finished && "ready".equals(state)) {
                     nextGridRead = 0;
                     refreshGrid();
                     return;
                 }
                 if (image != null) {
                     context.showGrid(image, finished);
-                    gotFinalGrid = finished;
+                    if (finished) finalGridStatus = "已保存栅格　白 空闲 · 黑 障碍 · 灰 未知";
                 } else {
+                    if (finalMissing) {
+                        context.clearGrid();
+                        finalGridStatus = info;
+                    }
                     context.setGridStatus(info);
                 }
                 nextGridRead = SystemClock.elapsedRealtime() + (finished ? 10000 : 1800);

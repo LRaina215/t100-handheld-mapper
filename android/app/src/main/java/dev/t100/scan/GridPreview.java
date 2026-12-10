@@ -18,11 +18,11 @@ final class GridPreview extends View {
     private final ScaleGestureDetector pinch;
     private final GestureDetector drag;
     private float zoom = 1, offsetX, offsetY;
+    private boolean expanded;
 
     GridPreview(Context context) {
         super(context);
         setBackgroundColor(0xff203038);
-        setContentDescription("二维栅格，可双指缩放或拖动");
         pinch = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScale(ScaleGestureDetector detector) {
                 float next = Math.max(1, Math.min(16, zoom * detector.getScaleFactor()));
@@ -53,6 +53,11 @@ final class GridPreview extends View {
         invalidate();
     }
 
+    void setExpanded(boolean value) {
+        expanded = value;
+        setContentDescription(value ? "二维栅格，可双指缩放或拖动" : null);
+    }
+
     void fit() {
         zoom = 1;
         offsetX = offsetY = 0;
@@ -73,6 +78,7 @@ final class GridPreview extends View {
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
+        if (!expanded) return false;
         pinch.onTouchEvent(event);
         drag.onTouchEvent(event);
         return true;
