@@ -1,9 +1,13 @@
 """Synthetic geometry regressions for the live and packaged floor grid."""
+import json
+import struct
 import unittest
+import zlib
 
 import numpy as np
 
-from grid import FREE, OCCUPIED, UNKNOWN, Grid
+from grid import FREE, OCCUPIED, UNKNOWN, Grid, png_bytes
+from gravity_frame import PreviewGravity, apply_quaternion
 
 
 def corridor(ceiling, offset=(0., 0., 0.), floor_reference=None):
@@ -32,6 +36,31 @@ def pixel(grid, x, y):
 
 
 class GridTest(unittest.TestCase):
+    def test_live_png_embeds_geometry_for_the_exact_raster(self):
+        raster = np.array([[OCCUPIED, UNKNOWN, FREE], [FREE, UNKNOWN, OCCUPIED]], np.uint8)
+        geometry = dict(frame='live-z-up', grid_origin=[-2.5, .4, 0], shape_rows_cols=[2, 3], resolution_m=.05)
+        png = png_bytes(raster, geometry)
+        # The HTTP handler can read the complete geometry before the first IDAT, without re-reading the grid.
+        size, kind = struct.unpack_from('>I4s', png, 33)
+        self.assertEqual(kind, b'tEXt')
+        key, value = png[41:41+size].split(b'\0')
+        self.assertEqual(key, b'T100-Grid')
+        self.assertEqual(json.loads(value), geometry)
+        self.assertEqual(zlib.crc32(kind+png[41:41+size]), struct.unpack_from('>I', png, 41+size)[0])
+        self.assertEqual(png_bytes(raster)[37:41], b'IDAT')
+
+    def test_preview_level_uses_the_current_body_attitude_and_accepts_legacy_g(self):
+        up_body = np.array([.3, .4, np.sqrt(.75)])
+        body = np.array([0., 0., np.sin(.6), np.cos(.6)])
+        for magnitude in (9.80665, 1.):
+            gravity = PreviewGravity()
+            self.assertIsNone(gravity.rotation(0, [0.,0.,0.], body))
+            for i in range(81):
+                gravity.add_imu(i*5_000_000, magnitude*up_body, (0.,0.,0.))
+            correction = gravity.rotation(400_000_000, [0.,0.,0.], body)
+            np.testing.assert_allclose(apply_quaternion(correction, apply_quaternion(body, up_body)),
+                                       [0, 0, 1], atol=1e-10)
+
     def test_ceiling_boundary_and_low_obstacle(self):
         for offset in ((0.,0.,0.), (-2.1,-.15,-1.063)):
             x, y, z = offset

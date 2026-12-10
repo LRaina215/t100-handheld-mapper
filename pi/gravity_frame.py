@@ -1,4 +1,6 @@
 """Level FAST-LIO's IMU body poses and camera_init points into one Z-up map."""
+from collections import deque
+
 import numpy as np
 
 
@@ -119,8 +121,7 @@ def estimate(bag, poses):
     raise GravityUnavailable('IMU 与轨迹缺少足够的一致观测，无法确定竖直方向')
 
 
-def level_map(bag, pts, trajectory):
-    up, count, method = estimate(bag, trajectory)
+def up_to_z(up):
     # Shortest rotation from specific-force up to +Z; in the antiparallel
     # case, rotate about the original X axis to resolve the ambiguity.
     z = np.array([0., 0., 1.])
@@ -131,6 +132,63 @@ def level_map(bag, pts, trajectory):
         q = np.r_[axis*(np.sin(angle/2)/sine), np.cos(angle/2)]
     else:
         q = np.array([1., 0., 0., 0.]) if up[2] < 0 else np.array([0., 0., 0., 1.])
+    return q
+
+
+class PreviewGravity:
+    """Estimate once in each FAST-LIO session using the same gravity convention as the export."""
+    def __init__(self):
+        self.imu = deque(maxlen=1400)
+        self.poses = []
+        self.moving = deque(maxlen=20)
+        self.accel_scale = None
+
+    def add_imu(self, stamp, accel, gyro):
+        self.imu.append((stamp, *accel, *gyro))
+
+    def rotation(self, stamp, position, attitude):
+        if not self.imu:
+            return None
+        # During startup the body attitude is constant over this short window.
+        samples = [s for s in self.imu if stamp - 550_000_000 <= s[0] <= stamp]
+        if len(samples) >= 24 and samples[-1][0] - samples[0][0] >= 250_000_000:
+            values = np.asarray(samples)
+            intervals = np.diff(values[:, 0])
+            magnitude = np.median(np.linalg.norm(values[:, 1:4], axis=1))
+            if self.accel_scale is None:
+                # Original T100 bags use m/s²; the bundled Classroom Livox driver uses g.
+                if .93 < magnitude < 1.07:
+                    self.accel_scale = 9.80665
+                elif 9.1 < magnitude < 10.5:
+                    self.accel_scale = 1.
+            values[:, 1:4] *= self.accel_scale or 1.
+            median = np.median(values[:, 1:4], axis=0)
+            if (stamp - samples[-1][0] <= 80_000_000 and np.all(intervals > 0)
+                    and intervals.max() <= 50_000_000 and 9.35 < np.linalg.norm(median) < 10.25
+                    and np.max(np.linalg.norm(values[:, 4:7], axis=1)) <= .16
+                    and np.quantile(np.linalg.norm(values[:, 1:4] - median, axis=1), .9) <= .45):
+                up = apply_quaternion(attitude, median)
+                return up_to_z(up / np.linalg.norm(up))
+
+        # Some older bags begin in motion. Use the offline estimator's paired
+        # force/position windows, retaining a few votes rather than the entire scan.
+        self.poses.append((stamp * 1e-9, *position, *attitude))
+        if self.poses[-1][0] - self.poses[0][0] < 2:
+            return None
+        start, end = self.poses[0][0], self.poses[-1][0]
+        interval = np.asarray([(s[0] * 1e-9, *s[1:]) for s in self.imu if start <= s[0] * 1e-9 <= end])
+        if len(interval):
+            interval[:, 1:4] *= self.accel_scale or 1.
+        quiet = []
+        measure_window(interval, np.asarray(self.poses), quiet, self.moving)
+        self.poses = self.poses[-1:]
+        result = consensus(quiet, 1, 1.5) or consensus(self.moving, 3, 2.)
+        return up_to_z(result[0]) if result is not None else None
+
+
+def level_map(bag, pts, trajectory):
+    up, count, method = estimate(bag, trajectory)
+    q = up_to_z(up)
     rotation = apply_quaternion(q, np.eye(3)).T
     pts[:, :3] = pts[:, :3] @ rotation.T
     trajectory[:, 1:4] = trajectory[:, 1:4] @ rotation.T

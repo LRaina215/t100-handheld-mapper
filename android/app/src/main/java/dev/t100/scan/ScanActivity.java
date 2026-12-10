@@ -13,13 +13,15 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.PopupMenu;
 import android.widget.TextView;
 import java.io.*;
 import java.net.*;
@@ -35,11 +37,13 @@ public final class ScanActivity extends Activity {
     private MapView map;
     private GridPreview grid;
     private LinearLayout gridPanel;
-    private TextView gridCaption, roof, follow, plan, frontierToggle;
+    private TextView gridCaption, roof, follow, overview, plan, fitGrid, closeGrid, frontierToggle;
+    private LinearLayout cameraBar;
+    private MapView.Camera selectedCamera;
     private boolean gridExpanded, hasGrid, showFrontiers;
     private FrameLayout.LayoutParams miniLayout;
     private String gridStatus = "等待二维栅格";
-    private TextView status;
+    private TextView status, trackKey;
     private CaptureControls capture;
     private volatile int generation,points,poses;
     private volatile long lastPose;
@@ -49,14 +53,16 @@ public final class ScanActivity extends Activity {
     private volatile Socket active;
     private Thread reader;
     private final Runnable refresh=new Runnable(){public void run(){
+        trackKey.setVisibility(!gridExpanded && poses > 0 ? View.VISIBLE : View.GONE);
         if (gridExpanded) {
             status.setText(gridStatus);
             main.postDelayed(this,400);
             return;
         }
+        setCameraHighlight(map.camera());
         String text=connection;
         if (!displayedSavedMap.isEmpty() && displayedSavedMap.equals(requestedSavedMap)) {
-            text = "已同步保存地图";
+            text = "已保存地图";
         } else if (!requestedSavedMap.isEmpty()) {
             text = savedSyncFailed ? "实时预览 · 保存地图待同步" : "正在同步保存地图";
         } else if("已连接".equals(text)) {
@@ -103,9 +109,12 @@ public final class ScanActivity extends Activity {
         status.setSingleLine(true);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout controls=new LinearLayout(this);
-        roof=label("显示顶部",14);
-        TextView fit=label("全图",14);
-        plan=label("地图视图 ▾",14);
+        roof=label("顶部 隐藏",14);
+        fitGrid=label("适应全图",14);
+        closeGrid=label("收起小地图",14);
+        follow=label("跟随",14);
+        overview=label("全图",14);
+        plan=label("俯视",14);
         frontierToggle = label("", 14);
         showFrontiers = getPreferences(MODE_PRIVATE).getBoolean("showFrontiers", true);
         updateFrontierControls();
@@ -115,33 +124,39 @@ public final class ScanActivity extends Activity {
             getPreferences(MODE_PRIVATE).edit().putBoolean("showFrontiers", showFrontiers).apply();
             updateFrontierControls();
         });
-        follow=label("近景跟随",14);
         roof.setOnClickListener(v -> {
-            boolean hidden = roof.isSelected();
-            roof.setSelected(!hidden);
-            roof.setText(hidden ? "显示顶部" : "隐藏顶部");
-            map.setHideRoof(hidden);
+            boolean showRoof = !roof.isSelected();
+            roof.setSelected(showRoof);
+            roof.setText(showRoof ? "顶部 显示" : "顶部 隐藏");
+            map.setHideRoof(!showRoof);
         });
-        plan.setOnClickListener(v -> {
-            if (gridExpanded) {
-                setGridExpanded(false);
-                return;
-            }
-            PopupMenu menu = new PopupMenu(this, plan);
-            menu.getMenu().add(0, 1, 0, "三维点云");
-            menu.getMenu().add(0, 2, 1, "轨迹俯视");
-            menu.getMenu().add(0, 3, 2, "二维栅格");
-            menu.setOnMenuItemClickListener(choice -> {
-                if (choice.getItemId() == 3) setGridExpanded(true);
-                else if (choice.getItemId() == 2) map.planView();
-                else map.overview();
-                return true;
-            });
-            menu.show();
+        follow.setOnClickListener(v -> selectCamera(MapView.Camera.FOLLOW));
+        overview.setOnClickListener(v -> selectCamera(MapView.Camera.OVERVIEW));
+        overview.setContentDescription("全图，长按显示全部回波");
+        overview.setOnLongClickListener(v -> {
+            map.overview(true);
+            setCameraHighlight(MapView.Camera.OVERVIEW);
+            return true;
         });
-        fit.setOnClickListener(v -> { if (gridExpanded) grid.fit(); else map.overview(); });
-        follow.setOnClickListener(v->map.followPose());
-        controls.addView(roof);LinearLayout.LayoutParams item=new LinearLayout.LayoutParams(-2,-2);item.leftMargin=dp(7);controls.addView(frontierToggle,item);controls.addView(fit,item);controls.addView(plan,item);controls.addView(follow,item);
+        plan.setOnClickListener(v -> selectCamera(MapView.Camera.PLAN));
+        fitGrid.setOnClickListener(v -> grid.fit());
+        closeGrid.setOnClickListener(v -> setGridExpanded(false));
+        cameraBar = new LinearLayout(this);
+        cameraBar.setBackground(panel());
+        cameraBar.setPadding(dp(2),dp(2),dp(2),dp(2));
+        for (TextView button : new TextView[]{follow, overview, plan}) {
+            button.setPadding(dp(12),dp(7),dp(12),dp(7));
+            cameraBar.addView(button);
+        }
+        setCameraHighlight(MapView.Camera.FOLLOW);
+        fitGrid.setVisibility(View.GONE);
+        closeGrid.setVisibility(View.GONE);
+        controls.addView(roof);
+        for (View button : new View[]{cameraBar, frontierToggle, fitGrid, closeGrid}) {
+            LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(-2,-2);
+            slot.leftMargin=dp(7);
+            controls.addView(button,slot);
+        }
         FrameLayout.LayoutParams bottom=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);
         bottom.setMargins(0,0,dp(16),dp(12));root.addView(controls,bottom);
         TextView scan=label("开始实扫",14), replay=label("回放",14), history=label("录包",14);
@@ -159,6 +174,11 @@ public final class ScanActivity extends Activity {
         FrameLayout.LayoutParams top=new FrameLayout.LayoutParams(-1,-2,Gravity.TOP);
         top.setMargins(dp(16),dp(12),dp(16),0);
         root.addView(topBar,top);
+        trackKey=label("",12);
+        updateTrackKey(selectedCamera);
+        trackKey.setPadding(dp(8),dp(3),dp(8),dp(3));
+        trackKey.setVisibility(View.GONE);
+        root.addView(trackKey,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP | Gravity.LEFT));
         FrameLayout.LayoutParams activityCorner=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT);
         activity.setMaxLines(2);
         activity.setMaxWidth(dp(350));
@@ -167,6 +187,8 @@ public final class ScanActivity extends Activity {
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             int width = Math.min(dp(180), root.getWidth() / 4);
             int topMargin = topBar.getBottom() + dp(8);
+            trackKey.setTranslationX(dp(16));
+            trackKey.setTranslationY(topMargin);
             int height = Math.max(1, Math.min(width * 4 / 5, controls.getTop() - dp(8) - topMargin));
             if (miniLayout.width == width && miniLayout.height == height && miniLayout.topMargin == topMargin) return;
             miniLayout = new FrameLayout.LayoutParams(width, height, Gravity.TOP | Gravity.RIGHT);
@@ -189,6 +211,39 @@ public final class ScanActivity extends Activity {
     }
     @Override protected void onDestroy(){ capture.destroy(); super.onDestroy(); }
 
+    private void updateTrackKey(MapView.Camera camera) {
+        SpannableString markers = new SpannableString(camera == MapView.Camera.OVERVIEW
+                ? "◆ 起点　➤ 设备朝向　·　长按全图看全部回波" : "◆ 起点　➤ 设备朝向");
+        markers.setSpan(new ForegroundColorSpan(0xffffd152), 0, 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        markers.setSpan(new ForegroundColorSpan(0xff51ffce), 5, 11, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        trackKey.setText(markers);
+    }
+
+    private void selectCamera(MapView.Camera camera) {
+        if (camera == MapView.Camera.FOLLOW) map.followPose();
+        else if (camera == MapView.Camera.PLAN) map.planView();
+        else map.overview(false);
+        setCameraHighlight(camera);
+    }
+
+    private void setCameraHighlight(MapView.Camera camera) {
+        if (selectedCamera == camera) return;
+        selectedCamera = camera;
+        if (trackKey != null) updateTrackKey(camera);
+        styleMode(follow, camera == MapView.Camera.FOLLOW);
+        styleMode(overview, camera == MapView.Camera.OVERVIEW);
+        styleMode(plan, camera == MapView.Camera.PLAN);
+        roof.setVisibility(gridExpanded || camera == MapView.Camera.PLAN ? View.GONE : View.VISIBLE);
+    }
+
+    private void styleMode(TextView button, boolean selected) {
+        button.setSelected(selected);
+        GradientDrawable background = panel();
+        background.setColor(selected ? 0xffb4efda : Color.TRANSPARENT);
+        button.setBackground(background);
+        button.setTextColor(selected ? 0xff163b37 : 0xffc2d3d4);
+    }
+
     private void updateFrontierControls() {
         grid.setShowFrontiers(showFrontiers);
         frontierToggle.setText(showFrontiers ? "补扫提示 开" : "补扫提示 关");
@@ -208,9 +263,11 @@ public final class ScanActivity extends Activity {
         gridCaption.setVisibility(expanded ? View.GONE : View.VISIBLE);
         gridPanel.setVisibility(expanded || hasGrid ? View.VISIBLE : View.GONE);
         frontierToggle.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        roof.setVisibility(expanded ? View.GONE : View.VISIBLE);
-        follow.setVisibility(expanded ? View.GONE : View.VISIBLE);
-        plan.setText(expanded ? "收起小地图" : "地图视图 ▾");
+        roof.setVisibility(expanded || selectedCamera == MapView.Camera.PLAN ? View.GONE : View.VISIBLE);
+        cameraBar.setVisibility(expanded ? View.GONE : View.VISIBLE);
+        fitGrid.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        closeGrid.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        trackKey.setVisibility(!expanded && poses > 0 ? View.VISIBLE : View.GONE);
         if (expanded) status.setText(gridStatus);
     }
 
@@ -223,6 +280,8 @@ public final class ScanActivity extends Activity {
         hasGrid = false;
         grid.fit();
         grid.setFrame(null, GridFrontiers.NONE);
+        map.queueEvent(() -> map.setGroundGrid(null, null));
+        map.requestRender();
         if (!gridExpanded) gridPanel.setVisibility(View.GONE);
     }
 
@@ -231,9 +290,11 @@ public final class ScanActivity extends Activity {
         if (gridExpanded) status.setText(message);
     }
 
-    void showGrid(Bitmap bitmap, float[] openings, boolean finished) {
+    void showGrid(Bitmap bitmap, float[] openings, boolean finished, GridGeometry geometry) {
         hasGrid = true;
         grid.setFrame(bitmap, openings);
+        map.queueEvent(() -> map.setGroundGrid(bitmap, geometry));
+        map.requestRender();
         updateFrontierControls();
         gridPanel.setVisibility(View.VISIBLE);
         setGridStatus((finished ? "已保存栅格" : "实时栅格") + "　白 空闲 · 黑 障碍 · 灰 未知");
@@ -244,7 +305,7 @@ public final class ScanActivity extends Activity {
         requestedSavedMap = "";
         map.queueEvent(() -> {
             if (!requestedSavedMap.isEmpty()) return;
-            map.resetMap();
+            map.beginLiveView();
             points = poses = 0;
             lastPose = 0;
             displayedSavedMap = "";
@@ -269,7 +330,7 @@ public final class ScanActivity extends Activity {
         savedSyncFailed = false;
         map.queueEvent(() -> {
             if (!id.equals(requestedSavedMap)) return;
-            map.showSavedView(saved);
+            map.showSavedView(id, saved);
             points = saved.pointCount;
             poses = saved.poseCount;
             displayedSavedMap = id;

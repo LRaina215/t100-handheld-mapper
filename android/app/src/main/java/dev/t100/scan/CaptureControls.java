@@ -249,7 +249,14 @@ final class CaptureControls {
         if (!title.isEmpty()) detail = title + " · " + detail;
         if ("recording".equals(stage)) {
             int seconds = result.optInt("elapsed");
-            detail += String.format(Locale.US, "  %02d:%02d", seconds / 60, seconds % 60);
+            int duration = result.optInt("replay_duration_s");
+            if (duration > 0 && !"live".equals(source)) {
+                int elapsed = Math.min(seconds, duration);
+                detail += String.format(Locale.US, "  %02d:%02d / %02d:%02d", elapsed / 60, elapsed % 60,
+                        duration / 60, duration % 60);
+            } else {
+                detail += String.format(Locale.US, "  %02d:%02d", seconds / 60, seconds % 60);
+            }
             JSONObject signals = result.optJSONObject("signals");
             if (signals != null) {
                 String lidar = signals.optString("lidar");
@@ -335,6 +342,7 @@ final class CaptureControls {
         views.execute(() -> {
             Bitmap bitmap = null;
             float[] frontiers = GridFrontiers.NONE;
+            GridGeometry geometry = null;
             String message = null;
             boolean missing = false;
             try {
@@ -352,6 +360,8 @@ final class CaptureControls {
                             bitmap = BitmapFactory.decodeStream(in, null, options);
                             if (bitmap == null) throw new IOException("Invalid grid image");
                             frontiers = GridPreview.findFrontiers(bitmap);
+                            geometry = GridGeometry.read(c.getHeaderField("X-T100-Grid-Geometry"),
+                                    id, finished, bitmap.getWidth(), bitmap.getHeight());
                         }
                     } else {
                         throw new IOException("Grid HTTP " + code);
@@ -362,6 +372,7 @@ final class CaptureControls {
             }
             final Bitmap image = bitmap;
             final float[] openings = frontiers;
+            final GridGeometry registration = geometry;
             final String info = message;
             final boolean finalMissing = finished && missing;
             main.post(() -> {
@@ -373,7 +384,7 @@ final class CaptureControls {
                     return;
                 }
                 if (image != null) {
-                    context.showGrid(image, openings, finished);
+                    context.showGrid(image, openings, finished, registration);
                     if (finished) finalGridStatus = "已保存栅格　白 空闲 · 黑 障碍 · 灰 未知";
                 } else {
                     if (finalMissing) {

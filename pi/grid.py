@@ -14,6 +14,7 @@ import numpy as np
 if not Path(__file__).with_name('scan_input.py').exists():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/octomap'))
 from scan_input import CLOUD, ODOM, cloud_xyz, map_frame, sensor_origin, stamp_ns
+from gravity_frame import apply_quaternion
 
 FREE, UNKNOWN, OCCUPIED = 254, 205, 0
 RANGE_M = 12.
@@ -28,15 +29,18 @@ def atomic_file(path, data):
     tmp.replace(path)
 
 
-def png_bytes(pixels):
+def png_bytes(pixels, geometry=None):
     def chunk(kind, payload):
         return (struct.pack('>I', len(payload)) + kind + payload
                 + struct.pack('>I', zlib.crc32(kind + payload)))
     rows, cols = pixels.shape
     raw = np.zeros((rows, cols + 1), dtype=np.uint8)
     raw[:, 1:] = pixels
+    metadata = b''
+    if geometry is not None:
+        metadata = chunk(b'tEXt', b'T100-Grid\x00' + json.dumps(geometry, separators=(',', ':')).encode('ascii'))
     return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', cols, rows, 8, 0, 0, 0, 0))
-            + chunk(b'IDAT', zlib.compress(raw.tobytes(), 2)) + chunk(b'IEND', b''))
+            + metadata + chunk(b'IDAT', zlib.compress(raw.tobytes(), 2)) + chunk(b'IEND', b''))
 
 
 def initial_floor(origin, xyz):
@@ -358,90 +362,73 @@ def native_frames(bag, transform, stride=1):
         yield origin, cloud_xyz(m) @ rot.T + shift
 
 
-def preview_rotation(imu, msg):
-    # FAST-LIO reports IMU body orientation in camera_init. Pair the initial
-    # quiet specific force with the current pose while both sensors are still.
-    stamp = stamp_ns(msg.header)
-    samples = [x for x in imu if stamp - 550_000_000 <= x[0] <= stamp]
-    if len(samples) < 24 or samples[-1][0] - samples[0][0] < 250_000_000:
-        return None
-    if stamp - samples[-1][0] > 80_000_000 or np.max(np.diff([x[0] for x in samples])) > 50_000_000:
-        return None
-    values = np.asarray([x[1] for x in samples])
-    accel = values[:, :3]
-    median = np.median(accel, axis=0)
-    if (not 9.35 < np.linalg.norm(median) < 10.25
-            or np.max(np.linalg.norm(values[:, 3:], axis=1)) > .16
-            or np.quantile(np.linalg.norm(accel-median, axis=1), .9) > .45):
-        return None
-    _, q = odom_values(msg)
-    q = q / np.linalg.norm(q)
-    v = np.cross(q[:3], median)
-    up = median + 2*(q[3]*v + np.cross(q[:3], v))
-    up /= np.linalg.norm(up)
-    target = np.array([0., 0., 1.])
-    axis = np.cross(up, target)
-    if up[2] <= -1.+1e-12:
-        return np.diag([1., -1., -1.])
-    x, y, z = axis
-    skew = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
-    return np.eye(3) + skew + (skew@skew)/(1.+up[2])
-
-
 def live(folder, grid):
     import rclpy
+    from geometry_msgs.msg import QuaternionStamped
     from nav_msgs.msg import Odometry
     from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import Imu, PointCloud2
+    from sensor_msgs.msg import PointCloud2
 
     rclpy.init()
     node = rclpy.create_node('t100_live_grid')
-    imu = deque(maxlen=240)
-    poses, clouds = {}, {}
-    rotation = None
+    poses, clouds, alignments = {}, {}, {}
     rendered = 0
-
-    def on_imu(msg):
-        if rotation is None:
-            a, w = msg.linear_acceleration, msg.angular_velocity
-            imu.append((stamp_ns(msg.header), (a.x,a.y,a.z,w.x,w.y,w.z)))
+    initial_floor_z = grid.floor_z
+    active_alignment = None
 
     def pair(stamp):
-        if stamp in poses and stamp in clouds:
-            origin, msg = poses.pop(stamp), clouds.pop(stamp)
-            grid.add(origin, cloud_xyz(msg) @ rotation.T)
-        for pending in (poses, clouds):
-            while len(pending) > 8:
+        if stamp in poses and stamp in clouds and stamp in alignments:
+            origin, msg, rotation = poses.pop(stamp), clouds.pop(stamp), alignments.pop(stamp)
+            grid.add(rotation @ origin, cloud_xyz(msg) @ rotation.T)
+        for pending in (poses, clouds, alignments):
+            while len(pending) > 12:
                 del pending[next(iter(pending))]
 
     def on_pose(msg):
-        nonlocal rotation
-        if rotation is None:
-            rotation = preview_rotation(imu, msg)
-            if rotation is None:
-                return
+        if msg.header.frame_id != 'camera_init' or msg.child_frame_id != 'body':
+            return
         stamp = stamp_ns(msg.header)
-        poses[stamp] = rotation @ sensor_origin(*odom_values(msg))
+        poses[stamp] = sensor_origin(*odom_values(msg))
         pair(stamp)
 
     def on_cloud(msg):
-        if rotation is not None and msg.header.frame_id == 'camera_init':
+        if msg.header.frame_id == 'camera_init':
             stamp = stamp_ns(msg.header)
             clouds[stamp] = msg
             pair(stamp)
+
+    def on_alignment(msg):
+        nonlocal active_alignment, grid, rendered
+        if msg.header.frame_id != 'camera_init':
+            return
+        q = msg.quaternion
+        stamp = stamp_ns(msg.header)
+        alignment = (q.x, q.y, q.z, q.w)
+        if active_alignment is not None and active_alignment != alignment:
+            # A restarted preview publisher can choose a new level frame.
+            # Never accumulate rays measured in different frames in one grid.
+            grid = Grid(grid.resolution, grid.height, initial_floor_z)
+            rendered = 0
+            alignments.clear()
+            (folder/'live-grid.png').unlink(missing_ok=True)
+        active_alignment = alignment
+        alignments[stamp] = apply_quaternion(np.asarray(alignment), np.eye(3)).T
+        pair(stamp)
 
     def preview():
         nonlocal rendered
         if not grid.frames or rendered == grid.frames:
             return
         try:
-            raster, _ = grid.raster()
+            raster, origin = grid.raster()
         except ValueError:
             return
-        atomic_file(folder/'live-grid.png', png_bytes(raster))
+        geometry = dict(frame='live-z-up', grid_origin=origin, shape_rows_cols=list(raster.shape),
+                        resolution_m=grid.resolution)
+        atomic_file(folder/'live-grid.png', png_bytes(raster, geometry))
         rendered = grid.frames
 
-    node.create_subscription(Imu, '/livox/imu', on_imu, qos_profile_sensor_data)
+    node.create_subscription(QuaternionStamped, '/t100/preview_alignment', on_alignment, 10)
     node.create_subscription(Odometry, ODOM, on_pose, qos_profile_sensor_data)
     node.create_subscription(PointCloud2, CLOUD, on_cloud, qos_profile_sensor_data)
     node.create_timer(2., preview)

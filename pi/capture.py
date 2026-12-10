@@ -694,8 +694,11 @@ class Handler(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 self.reply({'error':'本次扫描暂无二维图'}, 404)
                 return
+            geometry = self.grid_geometry(grid.group(1), path, data)
             self.send_response(200)
             self.send_header('Content-Type', 'image/png')
+            if geometry is not None:
+                self.send_header('X-T100-Grid-Geometry', geometry)
             self.send_header('Content-Length', str(len(data)))
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
@@ -737,6 +740,33 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+
+    def grid_geometry(self, scan_id, path, png):
+        # The live renderer embeds the extent of each cropped PNG immediately after IHDR.
+        # Reading a separate sidecar here could pair consecutive frames with different origins.
+        try:
+            if png[37:41] == b'tEXt':
+                length = int.from_bytes(png[33:37], 'big')
+                if length > 0 and length <= 1024:
+                    key, _, value = png[41:41 + length].partition(b'\0')
+                    if key == b'T100-Grid':
+                        report = json.loads(value)
+                        if report.get('frame') == 'live-z-up':
+                            return self.grid_header(scan_id, report)
+            if path.parent == SCANS / scan_id:
+                state = self.server.capture.public()
+                if state.get('id') == scan_id and state['state'] == 'ready':
+                    report = json.loads((path.parent / 'grid.json').read_text())
+                    if report['frame'] == 'map' and report['scan_id'] == scan_id:
+                        return self.grid_header(scan_id, report)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass  # Older recordings can still display their standalone PNG.
+
+    @staticmethod
+    def grid_header(scan_id, report):
+        geometry = {key: report[key] for key in ('frame', 'grid_origin', 'shape_rows_cols', 'resolution_m')}
+        geometry['scan_id'] = scan_id
+        return json.dumps(geometry, allow_nan=False, separators=(',', ':'))
 
     def do_saved_view(self, scan_id):
         if self.headers.get('X-T100-App') != 'scan':
