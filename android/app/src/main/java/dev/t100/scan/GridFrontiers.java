@@ -1,67 +1,102 @@
 package dev.t100.scan;
 
-/** Free cells along a continuous opening into unknown space on the Pi's trinary preview. */
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/** Ordered stretches of the actual free/unknown boundary, in PNG pixel coordinates. */
 final class GridFrontiers {
     static final byte WALL = 0, UNKNOWN = 1, FREE = 2;
-    private static final byte EDGE = 3;
-    // Ten cells span 50 cm in the standard 5 cm grid. Filter in grid space, independent of zoom.
-    private static final int MIN_SPAN = 10;
-    static final float[] NONE = new float[0];
+    static final int LIMIT = 5;
+    private static final int HAS_INCOMING = 16;
 
     private GridFrontiers() {}
 
-    /** Uses the supplied cells as scratch space. Coordinates are pixel centers in the original PNG. */
-    static float[] find(byte[] cells, int width, int height) {
-        int candidates = 0;
+    static List<float[]> find(byte[] cells, int width, int height, double resolution) {
+        int stride = width + 1;
+        byte[] graph = new byte[stride * (height + 1)];
+        int[] step = {1, stride, -1, -stride};
+        // Directed edges wind around free space. They meet even at a turn in the boundary.
         for (int y = 3; y < height - 3; y++) {
             for (int x = 3; x < width - 3; x++) {
-                int i = y * width + x;
-                if (cells[i] == FREE && isOpening(cells, i, width)) {
-                    cells[i] = EDGE;
-                    candidates++;
-                }
+                int cell = y * width + x;
+                if (cells[cell] != FREE || !isOpening(cells, cell, width)) continue;
+                int corner = y * stride + x;
+                if (cells[cell-width] == UNKNOWN) add(graph, corner, 0, step);
+                if (cells[cell+1] == UNKNOWN) add(graph, corner+1, 1, step);
+                if (cells[cell+width] == UNKNOWN) add(graph, corner+stride+1, 2, step);
+                if (cells[cell-1] == UNKNOWN) add(graph, corner+stride, 3, step);
             }
         }
-        if (candidates < MIN_SPAN) return NONE;
-
-        int[] queue = new int[candidates];
-        int kept = 0;
-        for (int i = 0; i < cells.length; i++) {
-            if (cells[i] != EDGE) continue;
-            int end = kept;
-            queue[end++] = i;
-            cells[i] = FREE;
-            int minX = i % width, maxX = minX, minY = i / width, maxY = minY;
-            for (int j = kept; j < end; j++) {
-                int cell = queue[j], x = cell % width, y = cell / width;
-                minX = Math.min(minX, x);
-                maxX = Math.max(maxX, x);
-                minY = Math.min(minY, y);
-                maxY = Math.max(maxY, y);
-                for (int row = cell - width; row <= cell + width; row += width) {
-                    for (int n = row - 1; n <= row + 1; n++) {
-                        if (cells[n] == EDGE) {
-                            queue[end++] = n;
-                            cells[n] = FREE;
-                        }
+        List<float[]> paths = new ArrayList<>();
+        int[] trail = new int[64];
+        // Trace open ends first, then any remaining loops or branches.
+        for (int pass = 0; pass < 2; pass++) {
+            for (int start = 0; start < graph.length; start++) {
+                if (pass == 0 && (graph[start] & HAS_INCOMING) != 0) continue;
+                while ((graph[start] & 15) != 0) {
+                    int current = start, count = 1;
+                    int direction = Integer.numberOfTrailingZeros(graph[start] & 15);
+                    int left = start % stride, right = left, top = start / stride, bottom = top;
+                    trail[0] = start;
+                    while ((graph[current] & 15) != 0) {
+                        int choices = graph[current] & 15;
+                        // Prefer the same free-cell side at a diagonal contact.
+                        int turn = (direction + 1) & 3;
+                        if ((choices & (1 << turn)) != 0) direction = turn;
+                        else if ((choices & (1 << direction)) == 0) direction = Integer.numberOfTrailingZeros(choices);
+                        graph[current] &= ~(1 << direction);
+                        current += step[direction];
+                        if (count == trail.length) trail = Arrays.copyOf(trail, 2 * count);
+                        trail[count++] = current;
+                        int px = current % stride, py = current / stride;
+                        left = Math.min(left, px); right = Math.max(right, px);
+                        top = Math.min(top, py); bottom = Math.max(bottom, py);
                     }
+                    if (Math.hypot(right-left, bottom-top) * resolution < 0.50) continue;
+                    float[] xy = new float[count * 2];
+                    for (int i = 0; i < count; i++) {
+                        xy[2*i] = trail[i] % stride;
+                        xy[2*i+1] = trail[i] / stride;
+                    }
+                    paths.add(xy);
                 }
             }
-            int dx = maxX - minX, dy = maxY - minY;
-            if (Math.hypot(dx, dy) >= MIN_SPAN - 1) kept = end;
         }
-        if (kept == 0) return NONE;
-        float[] points = new float[2 * kept];
-        for (int j = 0; j < kept; j++) {
-            points[2 * j] = queue[j] % width + .5f;
-            points[2 * j + 1] = queue[j] / width + .5f;
+        return paths;
+    }
+
+    private static void add(byte[] graph, int from, int direction, int[] step) {
+        graph[from] |= 1 << direction;
+        graph[from + step[direction]] |= HAS_INCOMING;
+    }
+
+    /** Fill the reusable output with the closest distinct boundaries within six metres. */
+    static void nearest(List<float[]> paths, float x, float y, double resolution, int[] selected, float[] distances) {
+        Arrays.fill(selected, -1);
+        Arrays.fill(distances, (float)(36.0 / (resolution * resolution)));
+        for (int i = 0; i < paths.size(); i++) {
+            float[] xy = paths.get(i);
+            float best = Float.POSITIVE_INFINITY;
+            for (int p = 0; p < xy.length; p += 2) {
+                float dx = xy[p] - x, dy = xy[p+1] - y;
+                best = Math.min(best, dx*dx + dy*dy);
+            }
+            for (int rank = 0; rank < selected.length; rank++) {
+                if (best >= distances[rank]) continue;
+                int remaining = selected.length - rank - 1;
+                System.arraycopy(selected, rank, selected, rank+1, remaining);
+                System.arraycopy(distances, rank, distances, rank+1, remaining);
+                selected[rank] = i;
+                distances[rank] = best;
+                break;
+            }
         }
-        return points;
     }
 
     private static boolean isOpening(byte[] cells, int i, int width) {
-        if (cells[i - 1] != UNKNOWN && cells[i + 1] != UNKNOWN
-                && cells[i - width] != UNKNOWN && cells[i + width] != UNKNOWN) return false;
+        if (cells[i-1] != UNKNOWN && cells[i+1] != UNKNOWN &&
+                cells[i-width] != UNKNOWN && cells[i+width] != UNKNOWN) return false;
         int unknown = 0, free = 0;
         for (int dy = -3; dy <= 3; dy++) {
             int row = i + dy * width;
@@ -69,10 +104,9 @@ final class GridFrontiers {
                 byte cell = cells[row + dx];
                 if (cell == WALL && Math.abs(dx) <= 1 && Math.abs(dy) <= 1) return false;
                 if (cell == UNKNOWN) unknown++;
-                if (cell >= FREE) free++;
+                if (cell == FREE) free++;
             }
         }
-        // Require space on both sides, so isolated speckles and thin unobserved strips do not count.
         return unknown >= 18 && free >= 12;
     }
 }

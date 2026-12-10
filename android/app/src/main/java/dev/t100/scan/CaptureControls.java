@@ -45,7 +45,7 @@ final class CaptureControls {
     private static final String AUTO_EXPORT = "auto_export";
     private static final String DOWNLOAD_FOLDER = Environment.DIRECTORY_DOWNLOADS + "/T100/";
     private final ScanActivity context;
-    private final TextView action, replay, label;
+    private final TextView action, replay;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService commands = Executors.newSingleThreadExecutor();
     private final ExecutorService transfers = Executors.newSingleThreadExecutor();
@@ -62,11 +62,10 @@ final class CaptureControls {
     private boolean gridLoading;
     private String finalGridStatus;
 
-    CaptureControls(ScanActivity context, TextView action, TextView replay, TextView history, TextView label) {
+    CaptureControls(ScanActivity context, TextView action, TextView replay, TextView history) {
         this.context = context;
         this.action = action;
         this.replay = replay;
-        this.label = label;
         saved = context.getSharedPreferences("scan_downloads", Context.MODE_PRIVATE);
         requested = context.getSharedPreferences("scan_export_requests", Context.MODE_PRIVATE);
         action.setOnClickListener(v -> {
@@ -141,7 +140,7 @@ final class CaptureControls {
                     main.post(() -> resumeExports(scans));
                 }
             } catch (Exception e) {
-                main.post(() -> setStatus("offline", "未连接树莓派，请检查热点 T100-Pi5-Test"));
+                main.post(() -> setStatus("offline", null));
             } finally {
                 main.post(this::pollAgain);
             }
@@ -175,28 +174,19 @@ final class CaptureControls {
         });
     }
 
-    private void setStatus(String value, String title) {
-        setStatus(value, title, false);
-    }
-
-    private void setStatus(String value, String title, boolean warning) {
+    private void setStatus(String value, JSONObject info) {
         state = value;
         updateButtons();
-        label.setTextColor(warning ? 0xffffba92 : 0xffe9f6f5);
         boolean idle = "idle".equals(state) || "ready".equals(state) || "failed".equals(state);
         boolean showTransfer = idle && !transfer.isEmpty() && (downloading || sessionId.equals(transferId));
         String archive = downloading && !sessionId.equals(transferId) && transferId.length() >= 6
                 ? " · " + transferId.substring(transferId.length() - 6) : "";
-        label.setText(title + (showTransfer ? "\n" + transfer + archive : ""));
+        context.captureStatus(value, info, showTransfer ? transfer + archive : "");
         refreshGrid();
     }
 
     private boolean active() {
         return "starting".equals(state) || "recording".equals(state);
-    }
-
-    boolean playingReplay() {
-        return active() && !"live".equals(source);
     }
 
     private boolean canStart() {
@@ -212,15 +202,8 @@ final class CaptureControls {
             action.setText("开始实扫");
         }
         action.setEnabled(!commandPending && (active() || canStart()));
-        action.setTextColor(active() ? 0xffff9d78 : action.isEnabled() ? 0xff8ff0d2 : 0xffa2b7b6);
         replay.setEnabled(canStart());
         replay.setAlpha(replay.isEnabled() ? 1f : 0.55f);
-    }
-
-    private static String signalLabel(String signal, String value) {
-        if ("live".equals(value)) return signal + "正常";
-        if ("stale".equals(value)) return signal + "中断";
-        return signal + "待更新";
     }
 
     private void apply(JSONObject result) {
@@ -228,45 +211,6 @@ final class CaptureControls {
         String stage = result.optString("state");
         source = result.optString("source");
         sessionId = result.optString("id");
-        String detail = result.optString("detail", "可开始实扫或回放");
-        boolean countdown = "starting".equals(stage) && result.has("still_seconds");
-        label.setTextSize(countdown ? 18 : 14);
-        if (countdown && result.optInt("still_seconds") > 0) {
-            detail = "保持静止   " + result.optInt("still_seconds") + " 秒";
-        }
-        JSONArray interrupted = result.optJSONArray("interrupted_signals");
-        boolean hadInterruption = interrupted != null && interrupted.length() > 0;
-        boolean warning = hadInterruption;
-        String title = "live".equals(source) ? "T100 实扫" : replayTitle(result);
-        if (!title.isEmpty()) detail = title + " · " + detail;
-        if ("recording".equals(stage)) {
-            int seconds = result.optInt("elapsed");
-            int duration = result.optInt("replay_duration_s");
-            if (duration > 0 && !"live".equals(source)) {
-                int elapsed = Math.min(seconds, duration);
-                detail += String.format(Locale.US, "  %02d:%02d / %02d:%02d", elapsed / 60, elapsed % 60,
-                        duration / 60, duration % 60);
-            } else {
-                detail += String.format(Locale.US, "  %02d:%02d", seconds / 60, seconds % 60);
-            }
-            JSONObject signals = result.optJSONObject("signals");
-            if (signals != null) {
-                String lidar = signals.optString("lidar");
-                String imu = signals.optString("imu");
-                String odom = signals.optString("odom");
-                boolean stale = "stale".equals(lidar) || "stale".equals(imu) || "stale".equals(odom);
-                warning |= stale;
-                if (hadInterruption && !stale) {
-                    detail += "\n数据已恢复 · 本次曾中断";
-                } else {
-                    detail += "\n" + signalLabel("雷达", lidar) + " · " + signalLabel("IMU ", imu)
-                            + " · " + signalLabel("位姿", odom);
-                }
-            }
-        }
-        if (hadInterruption && ("ready".equals(stage) || "saving".equals(stage))) {
-            detail += " · 本次曾中断";
-        }
         if ("starting".equals(stage) || "recording".equals(stage) || "idle".equals(stage)) context.followLiveMap();
         if ("ready".equals(stage)) {
             String id = result.optString("id");
@@ -278,7 +222,7 @@ final class CaptureControls {
                 transfer = "手机已保存 " + local;
             }
         }
-        setStatus(stage, detail, warning);
+        setStatus(stage, result);
     }
 
     private void syncSavedView(String id) {
@@ -330,9 +274,7 @@ final class CaptureControls {
         if (gridLoading || views.isShutdown() || SystemClock.elapsedRealtime() < nextGridRead) return;
         gridLoading = true;
         views.execute(() -> {
-            Bitmap bitmap = null;
-            float[] frontiers = GridFrontiers.NONE;
-            GridGeometry geometry = null;
+            GridPreview.Frame frame = null;
             String message = null;
             boolean missing = false;
             try {
@@ -347,11 +289,11 @@ final class CaptureControls {
                         try (InputStream in = c.getInputStream()) {
                             BitmapFactory.Options options = new BitmapFactory.Options();
                             options.inPreferredConfig = Bitmap.Config.RGB_565;
-                            bitmap = BitmapFactory.decodeStream(in, null, options);
+                            Bitmap bitmap = BitmapFactory.decodeStream(in, null, options);
                             if (bitmap == null) throw new IOException("Invalid grid image");
-                            frontiers = GridPreview.findFrontiers(bitmap);
-                            geometry = GridGeometry.read(c.getHeaderField("X-T100-Grid-Geometry"),
+                            GridGeometry geometry = GridGeometry.read(c.getHeaderField("X-T100-Grid-Geometry"),
                                     id, finished, bitmap.getWidth(), bitmap.getHeight());
+                            frame = GridPreview.prepare(bitmap, geometry);
                         }
                     } else {
                         throw new IOException("Grid HTTP " + code);
@@ -360,9 +302,7 @@ final class CaptureControls {
             } catch (IOException e) {
                 message = "二维栅格暂时未更新";
             }
-            final Bitmap image = bitmap;
-            final float[] openings = frontiers;
-            final GridGeometry registration = geometry;
+            final GridPreview.Frame image = frame;
             final String info = message;
             final boolean finalMissing = finished && missing;
             main.post(() -> {
@@ -374,8 +314,8 @@ final class CaptureControls {
                     return;
                 }
                 if (image != null) {
-                    context.showGrid(image, openings, finished, registration);
-                    if (finished) finalGridStatus = "已保存栅格　白 空闲 · 黑 障碍 · 灰 未知";
+                    context.showGrid(image, finished);
+                    if (finished) finalGridStatus = "已保存二维栅格";
                 } else {
                     if (finalMissing) {
                         context.clearGrid();

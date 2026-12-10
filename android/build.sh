@@ -13,7 +13,7 @@ javac -encoding UTF-8 --release 8 -classpath "$api" -d "$d/classes" app/src/main
 jar cf "$d/classes.jar" -C "$d/classes" .
 "$bt/d8" --min-api 24 --lib "$api" --output "$d/dex" "$d/classes.jar"
 "$bt/aapt2" compile --dir app/src/main/res -o "$d/resources.zip"
-"$bt/aapt2" link -I "$api" --manifest app/src/main/AndroidManifest.xml -o "$d/base.apk" "$d/resources.zip"
+"$bt/aapt2" link -I "$api" -A app/src/main/assets --manifest app/src/main/AndroidManifest.xml -o "$d/base.apk" "$d/resources.zip"
 (cd "$d/dex" && zip -q ../base.apk classes.dex)
 "$bt/zipalign" -f 4 "$d/base.apk" "$d/aligned.apk"
 key="${T100_KEYSTORE:-$HOME/.android/debug.keystore}"

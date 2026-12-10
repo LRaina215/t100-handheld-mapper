@@ -3,12 +3,15 @@ package dev.t100.scan;
 import android.content.Context;
 import android.opengl.GLSurfaceView;
 import android.opengl.Matrix;
+import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.nio.FloatBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 import static android.opengl.GLES20.*;
@@ -19,11 +22,32 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     // Two strip vertices per pose: xyz, tangent xyz, and side. The vertex shader applies the pixel width.
     private static final int STRIP_FLOATS = 7;
     private FloatBuffer strip = buffer(24000 * 2 * STRIP_FLOATS);
-    private final FloatBuffer marker = buffer(12);
+    private final FloatBuffer marker = buffer(30);
     private final float[] identity = new float[16], p0 = new float[4], p1 = new float[4];
     private final float density;
-    private float fixedHeight;
+    private float fixedHeight, floorZ;
+    private boolean floorMeasured;
+    private int nextFloorSample = 500;
     private int pointSize;
+    private int freshness, cloudVbo, gpuCapacity, uploaded;
+    private static final long FADE_MS = 4000;
+    private static final class Batch {
+        final int first;
+        int end;
+        final long at;
+        Batch(int first, int end, long at) { this.first = first; this.end = end; this.at = at; }
+    }
+    private final ArrayDeque<Batch> fresh = new ArrayDeque<>();
+    private final AtomicBoolean tickPending = new AtomicBoolean();
+    private final Runnable tick = () -> { tickPending.set(false); requestRender(); };
+    private boolean liveTail, savedScene;
+    private long lastFrameMs;
+    private long[] poseTimes = new long[24000];
+    private int recentStart, returnStart, returnEnd;
+    private long nextReturnCheck, lastReturnCue;
+    private volatile long returnUntil;
+    private boolean nearOldRoute;
+    private volatile float metresPerPixel;
     private float focusX, focusY;
     private int fittedCloudCount = -1;
     private float[] planCloudBounds;
@@ -31,13 +55,13 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private final float[] view = new float[16], proj = new float[16], vp = new float[16];
     private final float[] last = new float[7], center = new float[3];
     private int count, poses, program, coord, transform, mode, tint, heightRef;
-    private static final float DEFAULT_RANGE = 3.2f, DEFAULT_RISE = 0.8f;
-    private static final float ROOF_MARGIN = 0.8f;
+    private static final float DEFAULT_RANGE = 11.3f, DEFAULT_RISE = 6.8f;
+    private static final float ROOF_MARGIN = 1.35f;
     private static final float VERTICAL_FOV = 52f, OVERVIEW_FILL = 0.82f;
     private float followRange = DEFAULT_RANGE, followRise = DEFAULT_RISE;
     private int roofLimit, cutRoof;
     private boolean hideRoof = true;
-    private float yaw = 0.9f, pitch = 0.53f, distance = 9f, fingerX, fingerY;
+    private float yaw = -2.12f, pitch = 0.53f, distance = 9f, fingerX, fingerY;
     enum Camera { FOLLOW, OVERVIEW, PLAN }
     private volatile Camera camera = Camera.FOLLOW;
     private boolean pinched, fitPlan = true, frameAllReturns;
@@ -47,6 +71,9 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     Camera camera() { return camera; }
     float horizontalOffset() { return horizontalOffset; }
+    float metresPerPixel() { return metresPerPixel; }
+    boolean revisiting() { return SystemClock.elapsedRealtime() < returnUntil; }
+    void endSnapshot() { liveTail = true; }
     private final ScaleGestureDetector pinch;
 
     MapView(Context ctx) {
@@ -65,7 +92,11 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
                     if (camera == Camera.PLAN) {
                         fitPlan = false;
                         halfHeight = clamp(halfHeight / factor, 0.5f, 5000f);
-                    } else if (camera == Camera.FOLLOW) followRange = clamp(followRange / factor, 0.6f, 20f);
+                    } else if (camera == Camera.FOLLOW) {
+                        float next = clamp(followRange / factor, 0.6f, 60f);
+                        followRise *= next / followRange;
+                        followRange = next;
+                    }
                     else distance = clamp(distance / factor, 0.5f, 500f);
                 });
                 requestRender(); return true;
@@ -84,28 +115,73 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         fittedCloudCount = -1;
         planCloudBounds = null;
         count = poses = 0; cloud.clear(); trail.clear();
-        fixedHeight = 0;
+        fixedHeight = 0; floorZ = -1.2f; floorMeasured = false; nextFloorSample = 500;
+        fresh.clear(); uploaded = recentStart = 0;
+        liveTail = savedScene = nearOldRoute = false;
+        returnUntil = lastReturnCue = nextReturnCheck = lastFrameMs = 0;
     }
     void points(FloatBuffer data, int n) {
-        if (count+n > cloud.capacity()/3) return;
+        if (n <= 0 || count+n > cloud.capacity()/3) return;
+        if (liveTail) {
+            long now = SystemClock.elapsedRealtime();
+            Batch tail = fresh.peekLast();
+            if (tail != null && now - tail.at < 100) tail.end = count+n;
+            else fresh.addLast(new Batch(count, count+n, now));
+        }
         cloud.position(count*3); cloud.put(data); count+=n;
     }
     void trajectory(FloatBuffer data, int n) {
-        if (poses+n > trail.capacity()/3) return;
+        if (n <= 0 || poses+n > trail.capacity()/3) return;
+        long now = SystemClock.elapsedRealtime();
         trail.position(poses*3);
         for (int i = 0; i < n; i++) {
             data.get(last);
-            if (i == 0 && poses == 0) fixedHeight = last[2];
+            if (i == 0 && poses == 0) { fixedHeight = last[2]; floorZ = fixedHeight - 1.2f; }
             trail.put(last, 0, 3);
             int index = poses + i;
+            poseTimes[index] = now;
             if (index > 0) appendStripVertexPair(index - 1, Math.max(0, index - 2), index);
             appendStripVertexPair(index, Math.max(0, index - 1), index);
             minX = Math.min(minX, last[0]); maxX = Math.max(maxX, last[0]);
             minY = Math.min(minY, last[1]); maxY = Math.max(maxY, last[1]);
         }
         horizontalOffset = (float)Math.hypot(last[0] - trail.get(0), last[1] - trail.get(1));
+        if (poses == 0 && camera == Camera.FOLLOW) System.arraycopy(last,0,center,0,3);
         poses+=n;
-        if(camera == Camera.FOLLOW) System.arraycopy(last,0,center,0,3);
+        if (!liveTail) recentStart = poses;
+        if (liveTail && now >= nextReturnCheck) {
+            checkReturn(now);
+            nextReturnCheck = now + 500;
+        }
+    }
+
+    private void checkReturn(long now) {
+        if (poses < 2 || now - poseTimes[0] < 30000) return;
+        boolean wasAway = false;
+        int nearest = -1;
+        float best = 1.2f * 1.2f;
+        for (int i = poses-2; i >= 0; i--) {
+            float dx = trail.get(3*i) - last[0], dy = trail.get(3*i+1) - last[1];
+            float d2 = dx*dx + dy*dy;
+            if (d2 > 9) wasAway = true;
+            if (wasAway && now - poseTimes[i] >= 30000 && d2 < best
+                    && Math.abs(trail.get(3*i+2) - last[2]) < 0.6f) {
+                best = d2;
+                nearest = i;
+            }
+        }
+        if (nearest >= 0 && !nearOldRoute && (lastReturnCue == 0 || now-lastReturnCue > 12000)) {
+            returnUntil = now + 3500;
+            lastReturnCue = now;
+            returnStart = returnEnd = nearest;
+            while (returnStart > 0 && nearReturn(returnStart-1)) returnStart--;
+            while (returnEnd < poses-1 && now-poseTimes[returnEnd+1] >= 30000 && nearReturn(returnEnd+1)) returnEnd++;
+        }
+        nearOldRoute = nearest >= 0;
+    }
+    private boolean nearReturn(int i) {
+        float dx = trail.get(3*i)-last[0], dy = trail.get(3*i+1)-last[1];
+        return dx*dx+dy*dy <= 9 && Math.abs(trail.get(3*i+2)-last[2]) < 0.6f;
     }
     private void appendStripVertexPair(int pose, int before, int after) {
         int pos = 3 * pose, prev = 3 * before, next = 3 * after;
@@ -119,18 +195,29 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         }
     }
 
-    void showSavedView(SavedView saved) {
+    void showSavedView(SavedView saved, boolean preserveCamera) {
+        boolean keep = preserveCamera && (poses > 0 || count > 0);
+        float[] previousCenter = center.clone();
         if (saved.pointCount > cloud.capacity()/3) cloud = buffer(saved.pointCount*3);
         if (saved.poseCount > trail.capacity()/3) {
             trail = buffer(saved.poseCount*3);
             strip = buffer(saved.poseCount * 2 * STRIP_FLOATS);
+            poseTimes = new long[saved.poseCount];
         }
         resetMap();
         points(saved.points, saved.pointCount);
         trajectory(saved.poses, saved.poseCount);
-        frameAllReturns = false;
-        camera = Camera.OVERVIEW;
-        fitOverview();
+        savedScene = true;
+        // A finished map has no running clock. Distinguish its final approach in both views.
+        recentStart = Math.max(0, poses - 100);
+        if (keep) {
+            System.arraycopy(previousCenter,0,center,0,3);
+            fitPlan = false;
+        } else {
+            frameAllReturns = false;
+            camera = Camera.OVERVIEW;
+            fitOverview();
+        }
     }
     void beginLiveView() {
         resetMap();
@@ -285,7 +372,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
                     planY += dy * metersPerPixel;
                 } else {
                     yaw -= dx * 0.006f;
-                    if (camera == Camera.FOLLOW) followRise = clamp(followRise + dy * 3f * pixelFraction, 0.1f, 2.5f);
+                    if (camera == Camera.FOLLOW) followRise = clamp(followRise + dy * followRange * pixelFraction, 0.1f, 40f);
                     else pitch = clamp(pitch + dy * 0.006f, -1.47f, 1.47f);
                 }
             });
@@ -313,26 +400,33 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     @Override public void onSurfaceCreated(GL10 unused,EGLConfig cfg) {
         String vertex = "attribute vec3 pos; attribute vec4 tangentSide; uniform vec2 screenSize; uniform float stroke;"
-                + "uniform mat4 vp; uniform float m,z0,roof,cut,pointSize; "
+                + "uniform mat4 vp; uniform float m,z0,roof,cut,pointSize,fresh; "
                 + "uniform vec3 tint; varying vec3 c; void main(){gl_Position=vp*vec4(pos,1.0);"
                 + "if(m>1.5){vec4 d=vp*vec4(tangentSide.xyz,0.0);"
                 + "vec2 v=(d.xy*gl_Position.w-gl_Position.xy*d.w)*screenSize;"
                 + "vec2 n=vec2(-v.y,v.x)/max(length(v),0.000001);"
                 + "gl_Position.xy+=gl_Position.w*n*tangentSide.w*stroke/screenSize;}"
                 + "if(m<0.5 && cut>0.5 && pos.z>roof) gl_Position=vec4(2.0,2.0,2.0,1.0);"
-                + "gl_PointSize=pointSize; float h=clamp((pos.z-z0+1.5)/3.0,0.0,1.0);"
-                + "c=m<0.5 ? mix(mix(vec3(0.08,0.48,0.83),vec3(0.18,0.94,0.79),min(1.0,2.0*h)),"
-                + "vec3(1.0,0.72,0.30),max(0.0,2.0*h-1.0)) : tint;}";
+                + "float h=smoothstep(0.06,2.2,pos.z-z0);"
+                + "vec3 base=mix(mix(vec3(0.122,0.227,0.302),vec3(0.310,0.561,0.690),min(1.0,h/0.6)),"
+                + "vec3(0.812,0.910,0.949),max(0.0,(h-0.6)/0.4));"
+                + "gl_PointSize=pointSize*mix(0.76,1.10,min(1.0,h*4.0))+smoothstep(0.74,1.0,fresh);"
+                + "c=m<0.5 ? mix(base,vec3(1.0,0.710,0.278),fresh) : tint;}";
         program = program(vertex, "precision mediump float; varying vec3 c; void main(){gl_FragColor=vec4(c,1.0);}");
         coord=glGetAttribLocation(program,"pos");transform=glGetUniformLocation(program,"vp");mode=glGetUniformLocation(program,"m");tint=glGetUniformLocation(program,"tint");heightRef=glGetUniformLocation(program,"z0");
         pointSize = glGetUniformLocation(program, "pointSize");
+        freshness = glGetUniformLocation(program, "fresh");
         tangentSide = glGetAttribLocation(program, "tangentSide");
         screenSize = glGetUniformLocation(program, "screenSize");
         stroke = glGetUniformLocation(program, "stroke");
         roofLimit = glGetUniformLocation(program, "roof");
         cutRoof = glGetUniformLocation(program, "cut");
 
-        glClearColor(0.028f,0.052f,0.074f,1f);
+        int[] names = new int[1];
+        glGenBuffers(1, names, 0);
+        cloudVbo = names[0];
+        uploaded = gpuCapacity = 0;
+        glClearColor(0.067f,0.102f,0.125f,1f);
     }
     @Override public void onSurfaceChanged(GL10 unused,int w,int h){
         aspect = (float)w / Math.max(1, h);
@@ -342,8 +436,64 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private void draw(FloatBuffer b,int n,int primitive,int first) {
         b.position(0);glVertexAttribPointer(coord,3,GL_FLOAT,false,0,b);glDrawArrays(primitive,first,n);
     }
+
+    private void updateFloor() {
+        if (floorMeasured || poses == 0 || count < nextFloorSample) return;
+        nextFloorSample = count + Math.max(1200, count / 2);
+        final float low = fixedHeight - 2.6f;
+        int[] bins = new int[48];
+        int used = 0;
+        float originX = trail.get(0), originY = trail.get(1);
+        int step = Math.max(1, count/8192);
+        for (int i = 0; i < count; i += step) {
+            int at = i*3;
+            float x = cloud.get(at)-originX, y = cloud.get(at+1)-originY;
+            if (x*x+y*y > 9) continue;
+            int bin = (int)Math.floor((cloud.get(at+2)-low)/0.05f);
+            if (bin >= 0 && bin < bins.length) bins[bin]++;
+            used++;
+        }
+        for (int i = 0; i < bins.length && used >= 100; i++) {
+            if (bins[i] >= Math.max(12,0.085f * used)) {
+                floorZ = low+(i+0.5f)*0.05f;
+                floorMeasured = true;
+                return;
+            }
+        }
+    }
+
+    private void drawCloud(long now) {
+        glBindBuffer(GL_ARRAY_BUFFER, cloudVbo);
+        if (gpuCapacity < count) {
+            gpuCapacity = cloud.capacity()/3;
+            glBufferData(GL_ARRAY_BUFFER, gpuCapacity*12, null, GL_DYNAMIC_DRAW);
+            uploaded = 0;
+        }
+        if (uploaded < count) {
+            cloud.position(uploaded*3);
+            glBufferSubData(GL_ARRAY_BUFFER, uploaded*12, (count-uploaded)*12, cloud);
+            uploaded = count;
+        }
+        glVertexAttribPointer(coord,3,GL_FLOAT,false,0,0);
+        while (!fresh.isEmpty() && now-fresh.peekFirst().at >= FADE_MS) fresh.removeFirst();
+        int history = fresh.isEmpty() ? count : fresh.peekFirst().first;
+        glUniform1f(freshness,0f);
+        if (history > 0) glDrawArrays(GL_POINTS,0,history);
+        for (Batch batch : fresh) {
+            float age = (now-batch.at)/1000f;
+            glUniform1f(freshness,clamp((4f-age)/3f,0,1));
+            glDrawArrays(GL_POINTS,batch.first,batch.end-batch.first);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+
     @Override public void onDrawFrame(GL10 unused) {
         glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT); glUseProgram(program);
+        long now = SystemClock.elapsedRealtime();
+        float dt = lastFrameMs == 0 ? 0.1f : (now-lastFrameMs)/1000f;
+        lastFrameMs = now;
+        updateFloor();
+        boolean easing = false;
         if (camera == Camera.PLAN) {
             if (fitPlan && (count > 0 || poses > 0)) {
                 if (fittedCloudCount < 0 || count - fittedCloudCount >= Math.max(32, fittedCloudCount / 5)) {
@@ -365,31 +515,46 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
             Matrix.setIdentityM(view, 0);
             Matrix.translateM(view, 0, -planX, -planY, -last[2]);
             Matrix.multiplyMM(vp, 0, planProjection, 0, view, 0);
+            metresPerPixel = 2f*halfHeight / Math.max(1,getHeight());
         } else {
             boolean following = camera == Camera.FOLLOW;
+            if (following && !savedScene && poses > 0) {
+                float gain = 1f - (float)Math.exp(-dt / .22f);
+                for (int i = 0; i < 3; i++) {
+                    float delta = last[i]-center[i];
+                    center[i] += gain * delta;
+                    if (Math.abs(delta) > .005f) easing = true;
+                }
+            }
             float flat = following ? followRange : distance * (float)Math.cos(pitch);
             float rise = following ? followRise : distance * (float)Math.sin(pitch);
             Matrix.setLookAtM(view,0,center[0]+flat*(float)Math.cos(yaw),center[1]+flat*(float)Math.sin(yaw),
                     center[2]+rise,center[0],center[1],center[2],0,0,1);
             Matrix.multiplyMM(vp,0,proj,0,view,0);
+            float focalDistance = following ? (float)Math.hypot(flat,rise) : distance;
+            metresPerPixel = 2f * focalDistance * (float)Math.tan(Math.toRadians(VERTICAL_FOV/2)) / Math.max(1,getHeight());
         }
         glUniformMatrix4fv(transform,1,false,vp,0);
         glEnableVertexAttribArray(coord);
         glEnable(GL_DEPTH_TEST);
-        glUniform1f(heightRef, fixedHeight);
+        glUniform1f(heightRef, floorZ);
         glUniform1f(mode,0);
         glUniform1f(roofLimit, fixedHeight + ROOF_MARGIN);
         glUniform1f(cutRoof, hideRoof && poses > 0 ? 1f : 0f);
         float span = camera == Camera.PLAN ? 2 * halfHeight : camera == Camera.FOLLOW ? followRange : distance;
         glUniform1f(pointSize, clamp(0.05f * getHeight() / span, 1.8f, 4.5f));
-        if (count > 0) draw(cloud, count, GL_POINTS, 0);
-        if (poses > 0) drawTrack();
+        if (count > 0) drawCloud(now);
+        if (poses > 0) drawTrack(now);
         glDisableVertexAttribArray(coord);
+        boolean moving = easing || !fresh.isEmpty();
+        if ((moving || (!savedScene && recentStart < poses) || now < returnUntil) && tickPending.compareAndSet(false,true)) {
+            postDelayed(tick,moving ? 50 : 240);
+        }
     }
 
-    private void drawTrack() {
+    private void drawTrack(long now) {
         glDisable(GL_DEPTH_TEST);
-        int recent = Math.max(0, poses - 60);
+        while (!savedScene && recentStart < poses && now-poseTimes[recentStart] > 10000) recentStart++;
         glUniform1f(mode, 2);
         glUniform2f(screenSize, getWidth(), getHeight());
         strip.position(0);
@@ -397,26 +562,32 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         strip.position(3);
         glEnableVertexAttribArray(tangentSide);
         glVertexAttribPointer(tangentSide, 4, GL_FLOAT, false, 4 * STRIP_FLOATS, strip);
-        glUniform1f(stroke, 3.0f * density);
-        glUniform3f(tint, 0.10f, 0.15f, 0.19f);
+        glUniform1f(stroke, 3.6f * density);
+        glUniform3f(tint, 0.07f, 0.11f, 0.13f);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, poses * 2);
-        glUniform1f(stroke, 1.8f * density);
+        glUniform1f(stroke, 1.6f * density);
         glUniform3f(tint, 0.63f, 0.69f, 0.73f);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, poses * 2);
-        glUniform3f(tint, 1, 0.47f, 0.20f);
-        glDrawArrays(GL_TRIANGLE_STRIP, 2 * recent, 2 * (poses - recent));
+        if (now < returnUntil && returnEnd > returnStart) {
+            glUniform1f(stroke,2.4f*density);
+            glUniform3f(tint,.82f,.91f,.94f);
+            glDrawArrays(GL_TRIANGLE_STRIP,2*returnStart,2*(returnEnd-returnStart+1));
+        }
+        glUniform1f(stroke, 3.2f * density);
+        glUniform3f(tint, .97f, .985f, .99f);
+        if (recentStart < poses) glDrawArrays(GL_TRIANGLE_STRIP, 2 * recentStart, 2 * (poses-recentStart));
         glDisableVertexAttribArray(tangentSide);
         glUniform1f(mode, 1);
 
         // Project both marker directions before constructing their screen-sized silhouettes.
         glUniformMatrix4fv(transform, 1, false, identity, 0);
         if (project(trail.get(0), trail.get(1), trail.get(2), p0)) {
-            makeMarker(p0, 0, 1, 6 * density, false);
+            diamondRing(p0, 6 * density, 3 * density);
             glUniform3f(tint, 0.05f, 0.10f, 0.14f);
-            draw(marker, 4, GL_TRIANGLE_FAN, 0);
-            makeMarker(p0, 0, 1, 4 * density, false);
-            glUniform3f(tint, 1f, 0.82f, 0.32f);
-            draw(marker, 4, GL_TRIANGLE_FAN, 0);
+            draw(marker, 10, GL_TRIANGLE_STRIP, 0);
+            diamondRing(p0, 5 * density, 3.6f * density);
+            glUniform3f(tint, .93f, .96f, .97f);
+            draw(marker, 10, GL_TRIANGLE_STRIP, 0);
         }
         if (!project(last[0], last[1], last[2], p0)) return;
         float qx = last[3], qy = last[4], qz = last[5], qw = last[6];
@@ -430,12 +601,23 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
             if (length > 0.001f) { x /= length; y /= length; }
             else { x = 0; y = 1; arrow = false; }
         }
-        makeMarker(p0, x, y, 12 * density, arrow);
+        makeMarker(p0, x, y, 15 * density, arrow);
         glUniform3f(tint, 0.03f, 0.14f, 0.18f);
         draw(marker, 4, GL_TRIANGLE_FAN, 0);
-        makeMarker(p0, x, y, 9 * density, arrow);
-        glUniform3f(tint, 0.18f, 1f, 0.80f);
+        makeMarker(p0, x, y, 12 * density, arrow);
+        glUniform3f(tint, 0.243f, .941f, 0.784f);
         draw(marker, 4, GL_TRIANGLE_FAN, 0);
+    }
+
+    private void diamondRing(float[] p, float outer, float inner) {
+        marker.clear();
+        for (int i=0;i<=4;i++) {
+            int dx = i==1 ? 1 : i==3 ? -1 : 0;
+            int dy = i==0 || i==4 ? 1 : i==2 ? -1 : 0;
+            vertex(p,dx*outer,dy*outer);
+            vertex(p,dx*inner,dy*inner);
+        }
+        marker.position(0);
     }
 
     private boolean project(float x, float y, float z, float[] out) {

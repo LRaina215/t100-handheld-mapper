@@ -157,6 +157,7 @@ class Viewer(socketserver.BaseRequestHandler):
     def handle(self):
         state = self.server.state
         generation, points, poses = -1, 0, 0
+        snapshot_pending = True
         self.request.settimeout(5)
         self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
@@ -168,12 +169,17 @@ class Viewer(socketserver.BaseRequestHandler):
                     reset = generation != state.generation
                     if reset:
                         generation, points, poses = state.generation, 0, 0
+                        snapshot_pending = True
                     data, path = [], b''
                     alignment = state.alignment
+                    end_snapshot = False
                     if state.available():
                         data = state.chunks[points:]
                         path = b''.join(state.poses[poses:])
                         points, poses = len(state.chunks), len(state.poses)
+                        if snapshot_pending and state.frame and poses:
+                            snapshot_pending = False
+                            end_snapshot = True
                 if reset:
                     self.request.sendall(HEADER.pack(b'T1M1',1,0))
                 xyz, path = aligned_payload(b''.join(data), path, alignment)
@@ -181,6 +187,10 @@ class Viewer(socketserver.BaseRequestHandler):
                     self.request.sendall(HEADER.pack(b'T1M1',2,len(xyz)//12)+xyz)
                 if path:
                     self.request.sendall(HEADER.pack(b'T1M1',3,len(path)//POSE.size)+path)
+                if end_snapshot:
+                    # An empty XYZ packet is a no-op for older viewers. Subsequent
+                    # XYZ packets contain live increments rather than the initial backlog.
+                    self.request.sendall(HEADER.pack(b'T1M1',2,0))
                 if not data and not path:
                     self.request.sendall(HEADER.pack(b'T1M1',4,0))
         except OSError:
