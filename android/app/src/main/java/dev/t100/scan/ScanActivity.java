@@ -138,6 +138,7 @@ public final class ScanActivity extends Activity {
             setCameraHighlight(MapView.Camera.OVERVIEW);
             return true;
         });
+        plan.setContentDescription("俯视点云");
         plan.setOnClickListener(v -> selectCamera(MapView.Camera.PLAN));
         fitGrid.setOnClickListener(v -> grid.fit());
         closeGrid.setOnClickListener(v -> setGridExpanded(false));
@@ -233,7 +234,7 @@ public final class ScanActivity extends Activity {
         styleMode(follow, camera == MapView.Camera.FOLLOW);
         styleMode(overview, camera == MapView.Camera.OVERVIEW);
         styleMode(plan, camera == MapView.Camera.PLAN);
-        roof.setVisibility(gridExpanded || camera == MapView.Camera.PLAN ? View.GONE : View.VISIBLE);
+        roof.setVisibility(gridExpanded ? View.GONE : View.VISIBLE);
     }
 
     private void styleMode(TextView button, boolean selected) {
@@ -263,7 +264,7 @@ public final class ScanActivity extends Activity {
         gridCaption.setVisibility(expanded ? View.GONE : View.VISIBLE);
         gridPanel.setVisibility(expanded || hasGrid ? View.VISIBLE : View.GONE);
         frontierToggle.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        roof.setVisibility(expanded || selectedCamera == MapView.Camera.PLAN ? View.GONE : View.VISIBLE);
+        roof.setVisibility(expanded ? View.GONE : View.VISIBLE);
         cameraBar.setVisibility(expanded ? View.GONE : View.VISIBLE);
         fitGrid.setVisibility(expanded ? View.VISIBLE : View.GONE);
         closeGrid.setVisibility(expanded ? View.VISIBLE : View.GONE);
@@ -279,9 +280,7 @@ public final class ScanActivity extends Activity {
     void clearGrid() {
         hasGrid = false;
         grid.fit();
-        grid.setFrame(null, GridFrontiers.NONE);
-        map.queueEvent(() -> map.setGroundGrid(null, null));
-        map.requestRender();
+        grid.setFrame(null, GridFrontiers.NONE, null);
         if (!gridExpanded) gridPanel.setVisibility(View.GONE);
     }
 
@@ -292,9 +291,7 @@ public final class ScanActivity extends Activity {
 
     void showGrid(Bitmap bitmap, float[] openings, boolean finished, GridGeometry geometry) {
         hasGrid = true;
-        grid.setFrame(bitmap, openings);
-        map.queueEvent(() -> map.setGroundGrid(bitmap, geometry));
-        map.requestRender();
+        grid.setFrame(bitmap, openings, geometry);
         updateFrontierControls();
         gridPanel.setVisibility(View.VISIBLE);
         setGridStatus((finished ? "已保存栅格" : "实时栅格") + "　白 空闲 · 黑 障碍 · 灰 未知");
@@ -306,6 +303,7 @@ public final class ScanActivity extends Activity {
         map.queueEvent(() -> {
             if (!requestedSavedMap.isEmpty()) return;
             map.beginLiveView();
+            main.post(() -> grid.resetTrack(""));
             points = poses = 0;
             lastPose = 0;
             displayedSavedMap = "";
@@ -330,7 +328,12 @@ public final class ScanActivity extends Activity {
         savedSyncFailed = false;
         map.queueEvent(() -> {
             if (!id.equals(requestedSavedMap)) return;
-            map.showSavedView(id, saved);
+            FloatBuffer gridPoses = saved.poses.asReadOnlyBuffer();
+            map.showSavedView(saved);
+            main.post(() -> {
+                grid.resetTrack(id);
+                grid.appendTrack(gridPoses, saved.poseCount);
+            });
             points = saved.pointCount;
             poses = saved.poseCount;
             displayedSavedMap = id;
@@ -370,9 +373,18 @@ public final class ScanActivity extends Activity {
                     map.queueEvent(()->{
                         try {
                             if(id!=generation || streamSocket.isClosed() || !displayedSavedMap.isEmpty())return;
-                            if(kind==1){map.resetMap();points=poses=0;lastPose=0;}
+                            if(kind==1){
+                                map.resetMap();
+                                main.post(() -> grid.resetTrack(""));
+                                points=poses=0;lastPose=0;
+                            }
                             if(kind==2){map.points(data,n);points+=n;}
-                            if(kind==3&&n>0){map.trajectory(data,n);poses+=n;lastPose=SystemClock.elapsedRealtime();}
+                            if(kind==3&&n>0){
+                                FloatBuffer gridPoses = data.asReadOnlyBuffer();
+                                map.trajectory(data,n);
+                                main.post(() -> grid.appendTrack(gridPoses, n));
+                                poses+=n;lastPose=SystemClock.elapsedRealtime();
+                            }
                         } finally {done.countDown();}
                     });
                     map.requestRender();

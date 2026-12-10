@@ -1,9 +1,7 @@
 package dev.t100.scan;
 
 import android.content.Context;
-import android.graphics.Bitmap;
 import android.opengl.GLSurfaceView;
-import android.opengl.GLUtils;
 import android.opengl.Matrix;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
@@ -22,18 +20,13 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private static final int STRIP_FLOATS = 7;
     private FloatBuffer strip = buffer(24000 * 2 * STRIP_FLOATS);
     private final FloatBuffer marker = buffer(12);
-    private final FloatBuffer gridCorners = buffer(12), uv = buffer(8);
     private final float[] identity = new float[16], p0 = new float[4], p1 = new float[4];
     private final float density;
-    private int textureProgram, gridPosition, gridUv, gridMatrix, gridSampler, texture;
-    private boolean uploadGrid;
-    private Bitmap gridBitmap;
-    private GridGeometry gridGeometry;
-    private String savedId = "";
-    private float gridMinX, gridMinY, gridMaxX, gridMaxY;
     private float fixedHeight;
     private int pointSize;
     private float focusX, focusY;
+    private int fittedCloudCount = -1;
+    private float[] planCloudBounds;
     private int tangentSide, screenSize, stroke;
     private final float[] view = new float[16], proj = new float[16], vp = new float[16];
     private final float[] last = new float[7], center = new float[3];
@@ -42,7 +35,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private static final float ROOF_MARGIN = 0.8f;
     private static final float VERTICAL_FOV = 52f, OVERVIEW_FILL = 0.82f;
     private float followRange = DEFAULT_RANGE, followRise = DEFAULT_RISE;
-    private int roofLimit, cutRoof, planUniform;
+    private int roofLimit, cutRoof;
     private boolean hideRoof = true;
     private float yaw = 0.9f, pitch = 0.53f, distance = 9f, fingerX, fingerY;
     enum Camera { FOLLOW, OVERVIEW, PLAN }
@@ -60,7 +53,6 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         super(ctx);
         density = getResources().getDisplayMetrics().density;
         Matrix.setIdentityM(identity, 0);
-        uv.put(new float[]{0, 1, 1, 1, 0, 0, 1, 0}).position(0);
         setEGLContextClientVersion(2);
         setPreserveEGLContextOnPause(true);
         setRenderer(this);
@@ -89,10 +81,10 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         maxX = maxY = Float.NEGATIVE_INFINITY;
         horizontalOffset = 0;
         fitPlan = true;
+        fittedCloudCount = -1;
+        planCloudBounds = null;
         count = poses = 0; cloud.clear(); trail.clear();
         fixedHeight = 0;
-        if (gridGeometry != null && gridGeometry.live) setGroundGrid(null, null);
-        savedId = "";
     }
     void points(FloatBuffer data, int n) {
         if (count+n > cloud.capacity()/3) return;
@@ -127,7 +119,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         }
     }
 
-    void showSavedView(String id, SavedView saved) {
+    void showSavedView(SavedView saved) {
         if (saved.pointCount > cloud.capacity()/3) cloud = buffer(saved.pointCount*3);
         if (saved.poseCount > trail.capacity()/3) {
             trail = buffer(saved.poseCount*3);
@@ -136,7 +128,6 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         resetMap();
         points(saved.points, saved.pointCount);
         trajectory(saved.poses, saved.poseCount);
-        savedId = id;
         frameAllReturns = false;
         camera = Camera.OVERVIEW;
         fitOverview();
@@ -158,11 +149,11 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         requestRender();
     }
     void setHideRoof(boolean hidden) {
-        queueEvent(() -> hideRoof = hidden);
+        queueEvent(() -> { hideRoof = hidden; fittedCloudCount = -1; });
         requestRender();
     }
     void planView() {
-        queueEvent(() -> { camera = Camera.PLAN; fitPlan = true; });
+        queueEvent(() -> { camera = Camera.PLAN; fitPlan = true; fittedCloudCount = -1; });
         requestRender();
     }
     void overview(boolean allReturns) {
@@ -176,7 +167,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     private float[] sceneBounds(float roof) {
         // A small deterministic sample is sufficient to locate the occupied scene. Bounds only
-        // affect the overview camera. The full input and the complete trajectory are still drawn.
+        // affect camera framing. The full input and the complete trajectory are still drawn.
         int step = Math.max(1, (count + 4095) / 4096);
         int size = (count + step - 1) / step;
         float[][] sample = new float[3][size];
@@ -187,9 +178,9 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
             for (int axis = 0; axis < 3; axis++) sample[axis][used] = cloud.get(pos + axis);
             used++;
         }
-        if (used < 32) return null;
+        if (used == 0) return null;
         float[] bounds = new float[6];
-        int trim = Math.max(1, used / 100);
+        int trim = used < 32 ? 0 : Math.max(1, used / 100);
         for (int axis = 0; axis < 3; axis++) {
             Arrays.sort(sample[axis], 0, used);
             float lo = sample[axis][trim], hi = sample[axis][used - trim - 1];
@@ -303,76 +294,6 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         return true;
     }
 
-    // The YAML origin is the lower-left corner of cell (0,0). PNG row zero is at the top.
-    void setGroundGrid(Bitmap bitmap, GridGeometry geometry) {
-        if (geometry == null || bitmap == null) {
-            gridGeometry = null;
-            gridBitmap = null;
-            return;
-        }
-        gridGeometry = geometry;
-        gridBitmap = bitmap;
-        uploadGrid = true;
-        double cos = Math.cos(geometry.yaw), sin = Math.sin(geometry.yaw);
-        gridCorners.clear();
-        gridMinX = gridMinY = Float.POSITIVE_INFINITY;
-        gridMaxX = gridMaxY = Float.NEGATIVE_INFINITY;
-        for (int row = 0; row <= 1; row++) {
-            for (int col = 0; col <= 1; col++) {
-                double dx = col * geometry.width * geometry.resolution;
-                double dy = row * geometry.height * geometry.resolution;
-                float x = (float)(geometry.originX + cos * dx - sin * dy);
-                float y = (float)(geometry.originY + sin * dx + cos * dy);
-                gridMinX = Math.min(x, gridMinX); gridMaxX = Math.max(x, gridMaxX);
-                gridMinY = Math.min(y, gridMinY); gridMaxY = Math.max(y, gridMaxY);
-                gridCorners.put(x).put(y).put(0);
-            }
-        }
-        gridCorners.position(0);
-    }
-
-    private boolean hasGroundGrid() {
-        return gridGeometry != null && poses > 0 && (gridGeometry.live
-                ? savedId.isEmpty() : gridGeometry.scanId.equals(savedId));
-    }
-
-    private void drawGroundGrid() {
-        glUseProgram(textureProgram);
-        glDisable(GL_DEPTH_TEST);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, texture);
-        if (uploadGrid) {
-            int[] limit = new int[1];
-            glGetIntegerv(GL_MAX_TEXTURE_SIZE, limit, 0);
-            Bitmap upload = gridBitmap;
-            int largest = Math.max(upload.getWidth(), upload.getHeight());
-            if (largest > limit[0]) {
-                float scale = (float)limit[0] / largest;
-                upload = Bitmap.createScaledBitmap(upload, Math.max(1, (int)(upload.getWidth() * scale)),
-                        Math.max(1, (int)(upload.getHeight() * scale)), false);
-            }
-            // RGBA rows are always tightly 4-byte aligned, including odd-width RGB565 source maps.
-            if (upload.getConfig() != Bitmap.Config.ARGB_8888) {
-                Bitmap rgba = upload.copy(Bitmap.Config.ARGB_8888, false);
-                if (upload != gridBitmap) upload.recycle();
-                upload = rgba;
-            }
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-            GLUtils.texImage2D(GL_TEXTURE_2D, 0, upload, 0);
-            if (upload != gridBitmap) upload.recycle();
-            uploadGrid = false;
-        }
-        glUniform1i(gridSampler, 0);
-        glUniformMatrix4fv(gridMatrix, 1, false, vp, 0);
-        glEnableVertexAttribArray(gridPosition);
-        glVertexAttribPointer(gridPosition, 3, GL_FLOAT, false, 0, gridCorners);
-        glEnableVertexAttribArray(gridUv);
-        glVertexAttribPointer(gridUv, 2, GL_FLOAT, false, 0, uv);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glDisableVertexAttribArray(gridPosition);
-        glDisableVertexAttribArray(gridUv);
-    }
-
     private static int shader(int kind,String src) {
         int s=glCreateShader(kind); glShaderSource(s,src); glCompileShader(s);
         int[] ok=new int[1]; glGetShaderiv(s,GL_COMPILE_STATUS,ok,0);
@@ -392,7 +313,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     @Override public void onSurfaceCreated(GL10 unused,EGLConfig cfg) {
         String vertex = "attribute vec3 pos; attribute vec4 tangentSide; uniform vec2 screenSize; uniform float stroke;"
-                + "uniform mat4 vp; uniform float m,z0,roof,cut,plan,pointSize; "
+                + "uniform mat4 vp; uniform float m,z0,roof,cut,pointSize; "
                 + "uniform vec3 tint; varying vec3 c; void main(){gl_Position=vp*vec4(pos,1.0);"
                 + "if(m>1.5){vec4 d=vp*vec4(tangentSide.xyz,0.0);"
                 + "vec2 v=(d.xy*gl_Position.w-gl_Position.xy*d.w)*screenSize;"
@@ -401,34 +322,16 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
                 + "if(m<0.5 && cut>0.5 && pos.z>roof) gl_Position=vec4(2.0,2.0,2.0,1.0);"
                 + "gl_PointSize=pointSize; float h=clamp((pos.z-z0+1.5)/3.0,0.0,1.0);"
                 + "c=m<0.5 ? mix(mix(vec3(0.08,0.48,0.83),vec3(0.18,0.94,0.79),min(1.0,2.0*h)),"
-                + "vec3(1.0,0.72,0.30),max(0.0,2.0*h-1.0))*mix(1.0,0.52,plan) : tint;}";
+                + "vec3(1.0,0.72,0.30),max(0.0,2.0*h-1.0)) : tint;}";
         program = program(vertex, "precision mediump float; varying vec3 c; void main(){gl_FragColor=vec4(c,1.0);}");
         coord=glGetAttribLocation(program,"pos");transform=glGetUniformLocation(program,"vp");mode=glGetUniformLocation(program,"m");tint=glGetUniformLocation(program,"tint");heightRef=glGetUniformLocation(program,"z0");
         pointSize = glGetUniformLocation(program, "pointSize");
         tangentSide = glGetAttribLocation(program, "tangentSide");
         screenSize = glGetUniformLocation(program, "screenSize");
         stroke = glGetUniformLocation(program, "stroke");
-        planUniform = glGetUniformLocation(program, "plan");
         roofLimit = glGetUniformLocation(program, "roof");
         cutRoof = glGetUniformLocation(program, "cut");
 
-        textureProgram = program("attribute vec3 pos; attribute vec2 uv; uniform mat4 vp; varying vec2 v;"
-                        + "void main(){gl_Position=vp*vec4(pos,1.0);v=uv;}",
-                "precision mediump float; varying vec2 v; uniform sampler2D grid;"
-                        + "void main(){gl_FragColor=texture2D(grid,v);}");
-        gridPosition = glGetAttribLocation(textureProgram, "pos");
-        gridUv = glGetAttribLocation(textureProgram, "uv");
-        gridMatrix = glGetUniformLocation(textureProgram, "vp");
-        gridSampler = glGetUniformLocation(textureProgram, "grid");
-        int[] names = new int[1];
-        glGenTextures(1, names, 0);
-        texture = names[0];
-        glBindTexture(GL_TEXTURE_2D, texture);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        uploadGrid = true;
         glClearColor(0.028f,0.052f,0.074f,1f);
     }
     @Override public void onSurfaceChanged(GL10 unused,int w,int h){
@@ -442,11 +345,16 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     @Override public void onDrawFrame(GL10 unused) {
         glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT); glUseProgram(program);
         if (camera == Camera.PLAN) {
-            if (fitPlan && poses > 0) {
+            if (fitPlan && (count > 0 || poses > 0)) {
+                if (fittedCloudCount < 0 || count - fittedCloudCount >= Math.max(32, fittedCloudCount / 5)) {
+                    float roof = hideRoof && poses > 0 ? fixedHeight + ROOF_MARGIN : Float.POSITIVE_INFINITY;
+                    planCloudBounds = sceneBounds(roof);
+                    fittedCloudCount = count;
+                }
                 float left = minX, right = maxX, bottom = minY, top = maxY;
-                if (hasGroundGrid()) {
-                    left = Math.min(left, gridMinX); right = Math.max(right, gridMaxX);
-                    bottom = Math.min(bottom, gridMinY); top = Math.max(top, gridMaxY);
+                if (planCloudBounds != null) {
+                    left = Math.min(left, planCloudBounds[0]); right = Math.max(right, planCloudBounds[1]);
+                    bottom = Math.min(bottom, planCloudBounds[2]); top = Math.max(top, planCloudBounds[3]);
                 }
                 planX = (left + right) / 2;
                 planY = (bottom + top) / 2;
@@ -465,25 +373,21 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
                     center[2]+rise,center[0],center[1],center[2],0,0,1);
             Matrix.multiplyMM(vp,0,proj,0,view,0);
         }
-        boolean showGrid = camera == Camera.PLAN && hasGroundGrid();
-        if (showGrid) drawGroundGrid();
-        glUseProgram(program);
         glUniformMatrix4fv(transform,1,false,vp,0);
         glEnableVertexAttribArray(coord);
         glEnable(GL_DEPTH_TEST);
         glUniform1f(heightRef, fixedHeight);
         glUniform1f(mode,0);
-        glUniform1f(planUniform, camera == Camera.PLAN ? 1f : 0f);
         glUniform1f(roofLimit, fixedHeight + ROOF_MARGIN);
         glUniform1f(cutRoof, hideRoof && poses > 0 ? 1f : 0f);
         float span = camera == Camera.PLAN ? 2 * halfHeight : camera == Camera.FOLLOW ? followRange : distance;
         glUniform1f(pointSize, clamp(0.05f * getHeight() / span, 1.8f, 4.5f));
-        if (count > 0 && !showGrid) draw(cloud, count, GL_POINTS, 0);
-        if (poses > 0) drawTrack(showGrid);
+        if (count > 0) draw(cloud, count, GL_POINTS, 0);
+        if (poses > 0) drawTrack();
         glDisableVertexAttribArray(coord);
     }
 
-    private void drawTrack(boolean onGrid) {
+    private void drawTrack() {
         glDisable(GL_DEPTH_TEST);
         int recent = Math.max(0, poses - 60);
         glUniform1f(mode, 2);
@@ -497,8 +401,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         glUniform3f(tint, 0.10f, 0.15f, 0.19f);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, poses * 2);
         glUniform1f(stroke, 1.8f * density);
-        if (onGrid) glUniform3f(tint, 0.25f, 0.39f, 0.50f);
-        else glUniform3f(tint, 0.63f, 0.69f, 0.73f);
+        glUniform3f(tint, 0.63f, 0.69f, 0.73f);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, poses * 2);
         glUniform3f(tint, 1, 0.47f, 0.20f);
         glDrawArrays(GL_TRIANGLE_STRIP, 2 * recent, 2 * (poses - recent));
