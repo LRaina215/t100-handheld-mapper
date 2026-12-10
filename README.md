@@ -65,7 +65,7 @@ Pi 有两条独立的网络连接。有线口 `eth0`（`192.168.1.21`）直连�
 | --- | --- |
 | [hardware/](hardware/) | 当前 Pi 5 总装、离线三维预览、拓竹 A1 打印工程、紧固件清单。 |
 | [pi/](pi/) | 雷达控制、实扫、预览、ROS 录包、点云与轨迹导出，以及 systemd 服务。 |
-| [android/](android/) | 手机 App 源码、构建脚本和可直接安装的 APK。 |
+| [android/](android/) | 手机 App 源码、构建脚本和可直接安装的 APK。[三维预览改进建议](docs/三维预览改进建议.md) |
 | [tools/offline/](tools/offline/) | 在电脑上从原始录包用 KISS-ICP 另行重建地图的工具与说明，也可下载[工具包 ZIP](tools/T100-Map-Tools.zip)。 |
 | [docs/](docs/) | 从零部署、扫描方法与实测验收记录。 |
 
