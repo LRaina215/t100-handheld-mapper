@@ -36,6 +36,8 @@ Pi 有两条独立的网络连接。有线口 `eth0`（`192.168.1.21`）直连�
 | `bag/` | 可重新处理的 ROS 2 录包。包含原始 `/livox/lidar`、`/livox/imu`，也包含建图输出 `/cloud_registered` 和 `/Odometry`。 |
 | `scan.json` | 当次采集与导出信息。用录包另做二维栅格时，将 `map_preview.frame.T_map_from_camera_init` 同时用于配准点云和对应位姿，即可沿用 PCD 的坐标系。 |
 
+如需二维占据图，可以在电脑上用完整 ZIP 离线生成 OctoMap 和同坐标系的 PGM/YAML，按实测地面高度选择投影范围。[OctoMap 使用说明](tools/octomap/README.md)
+
 ## 从零部署
 
 实机组合为带风扇铝盒的树莓派 5（4 GB）、T100 雷达及专用电源/以太网线束、Android 手机。准备一张空白系统卡、可以联网的电脑，以及有此仓库读取权限的账号。完整指南按实际安装顺序给出了可复制的命令和每一步的成功标志。[从空白系统到第一次实扫](docs/部署.md)

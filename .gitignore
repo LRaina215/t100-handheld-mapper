@@ -13,3 +13,4 @@ __pycache__/
 *.keystore
 *.jks
 .env
+/.venv-octomap/
