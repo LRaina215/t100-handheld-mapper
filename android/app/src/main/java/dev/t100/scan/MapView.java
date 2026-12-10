@@ -22,8 +22,9 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
     // Two strip vertices per pose: xyz, tangent xyz, and side. The vertex shader applies the pixel width.
     private static final int STRIP_FLOATS = 7;
     private FloatBuffer strip = buffer(24000 * 2 * STRIP_FLOATS);
+    private final PoseArrow poseArrow = new PoseArrow();
     private final FloatBuffer marker = buffer(30);
-    private final float[] identity = new float[16], p0 = new float[4], p1 = new float[4];
+    private final float[] identity = new float[16], p0 = new float[4];
     private final float density;
     private float fixedHeight, floorZ;
     private boolean floorMeasured;
@@ -386,7 +387,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         int[] ok=new int[1]; glGetShaderiv(s,GL_COMPILE_STATUS,ok,0);
         if(ok[0]==0) throw new IllegalStateException(glGetShaderInfoLog(s)); return s;
     }
-    private static int program(String vertex, String fragment) {
+    static int program(String vertex, String fragment) {
         int v = shader(GL_VERTEX_SHADER, vertex);
         int f = shader(GL_FRAGMENT_SHADER, fragment);
         int id = glCreateProgram();
@@ -426,6 +427,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         glGenBuffers(1, names, 0);
         cloudVbo = names[0];
         uploaded = gpuCapacity = 0;
+        poseArrow.create();
         glClearColor(0.067f,0.102f,0.125f,1f);
     }
     @Override public void onSurfaceChanged(GL10 unused,int w,int h){
@@ -546,6 +548,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         if (count > 0) drawCloud(now);
         if (poses > 0) drawTrack(now);
         glDisableVertexAttribArray(coord);
+        if (poses > 0) poseArrow.draw(last, vp, view, camera == Camera.PLAN ? planProjection[5] : proj[5], getHeight(), density);
         boolean moving = easing || !fresh.isEmpty();
         if ((moving || (!savedScene && recentStart < poses) || now < returnUntil) && tickPending.compareAndSet(false,true)) {
             postDelayed(tick,moving ? 50 : 240);
@@ -579,7 +582,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         glDisableVertexAttribArray(tangentSide);
         glUniform1f(mode, 1);
 
-        // Project both marker directions before constructing their screen-sized silhouettes.
+        // The hollow start marker stays legible at every zoom.
         glUniformMatrix4fv(transform, 1, false, identity, 0);
         if (project(trail.get(0), trail.get(1), trail.get(2), p0)) {
             diamondRing(p0, 6 * density, 3 * density);
@@ -589,24 +592,7 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
             glUniform3f(tint, .93f, .96f, .97f);
             draw(marker, 10, GL_TRIANGLE_STRIP, 0);
         }
-        if (!project(last[0], last[1], last[2], p0)) return;
-        float qx = last[3], qy = last[4], qz = last[5], qw = last[6];
-        float dx = 1 - 2 * (qy * qy + qz * qz), dy = 2 * (qx * qy + qw * qz);
-        boolean arrow = Math.hypot(dx, dy) > 0.05 && project(last[0]+0.1f*dx, last[1]+0.1f*dy, last[2], p1);
-        float x = 0, y = 1;
-        if (arrow) {
-            x = (p1[0] - p0[0]) * getWidth();
-            y = (p1[1] - p0[1]) * getHeight();
-            float length = (float)Math.hypot(x, y);
-            if (length > 0.001f) { x /= length; y /= length; }
-            else { x = 0; y = 1; arrow = false; }
-        }
-        makeMarker(p0, x, y, 15 * density, arrow);
-        glUniform3f(tint, 0.03f, 0.14f, 0.18f);
-        draw(marker, 4, GL_TRIANGLE_FAN, 0);
-        makeMarker(p0, x, y, 12 * density, arrow);
-        glUniform3f(tint, 0.243f, .941f, 0.784f);
-        draw(marker, 4, GL_TRIANGLE_FAN, 0);
+
     }
 
     private void diamondRing(float[] p, float outer, float inner) {
@@ -626,18 +612,6 @@ final class MapView extends GLSurfaceView implements GLSurfaceView.Renderer {
         out[0] = (vp[0]*x + vp[4]*y + vp[8]*z + vp[12]) / w;
         out[1] = (vp[1]*x + vp[5]*y + vp[9]*z + vp[13]) / w;
         return true;
-    }
-
-    private void makeMarker(float[] p, float x, float y, float radius, boolean arrow) {
-        marker.clear();
-        vertex(p, radius*x, radius*y);
-        float back = arrow ? -.64f * radius : 0;
-        float side = arrow ? .70f * radius : radius;
-        vertex(p, back*x-side*y, back*y+side*x);
-        float tail = arrow ? -.21f*radius : -radius;
-        vertex(p, tail*x, tail*y);
-        vertex(p, back*x+side*y, back*y-side*x);
-        marker.position(0);
     }
 
     private void vertex(float[] p, float dx, float dy) {
