@@ -19,8 +19,8 @@ import java.util.Locale;
 
 /** Landscape operator display. Camera controls act on the cloud, the inset opens the grid. */
 final class ScanHud extends FrameLayout {
-    private static final int BG = 0xff111a20, PANEL = 0xf51a272d, EDGE = 0xff43555c;
-    private static final int WHITE = 0xffeaf2f2, MUTED = 0xffadc1c6, MINT = 0xff63e3c2, AMBER = 0xffffb547;
+    private static final int BG = 0xff09151f, PANEL = 0xf010242f, EDGE = 0xff304953;
+    private static final int WHITE = 0xffeaf2f2, MUTED = 0xffadc1c6, MINT = 0xff69ecc2, AMBER = 0xffff965f;
     private final ScanActivity host;
     private final MapView map;
     private final GridPreview grid;
@@ -31,7 +31,17 @@ final class ScanHud extends FrameLayout {
     private final FrameLayout viewport;
     private final SceneScale scale;
     private final View statusDot;
-    private final TextView[] modes = new TextView[3];
+    private final TextView[] modes = new TextView[4];
+    private final String[] colorNames = {"高度","远近","素色"};
+    private final int[][] colors = {{0xff315c8f,0xff30a6eb,0xff42e8c2,0xffffdb7d},
+            {0xff305e82,0xff68adae,0xffa8ffef},{0xff47647a,0xffa6ccd9}};
+    private final TextView palette, gridHint, keyTitle, low, high, fresh;
+    private final TextView[] options = new TextView[colorNames.length];
+    private final LinearLayout toolBar, library, legend, picker;
+    private final View swatchBar, dismiss;
+    private boolean showFresh;
+    private int colorIndex;
+    private final boolean compact;
     private MapView.Camera lastCamera;
     private boolean expanded, hasGrid, showFrontiers, hideRoof = true;
     private LayoutParams mini;
@@ -41,24 +51,25 @@ final class ScanHud extends FrameLayout {
     private boolean movementPending, actionEnabled;
     private int shownIndicator;
     private int elapsed, duration;
-    private boolean warning;
+    private boolean warning=true;
 
     ScanHud(ScanActivity host, MapView map, GridPreview grid) {
         super(host);
         this.host = host;
         this.map = map;
         this.grid = grid;
+        compact = getResources().getConfiguration().screenWidthDp < 730;
         this.face = Typeface.createFromAsset(host.getAssets(), "hud.otf");
         setBackgroundColor(BG);
         viewport = new FrameLayout(host);
         LayoutParams window = new LayoutParams(-1, -1);
-        window.bottomMargin = d(50);
+
         addView(viewport, window);
         viewport.addView(map, new LayoutParams(-1, -1));
 
         gridPanel = new LinearLayout(host);
         gridPanel.setOrientation(LinearLayout.VERTICAL);
-        gridPanel.setBackground(surface(0xff17262d, EDGE, 7));
+        gridPanel.setBackground(surface(0xf211242e, EDGE, 10));
         gridPanel.setClipToOutline(true);
         gridPanel.setPadding(d(1), d(1), d(1), d(1));
         gridName = label("二维通行图　↗", 12, WHITE);
@@ -66,6 +77,8 @@ final class ScanHud extends FrameLayout {
         gridName.setPadding(d(8), 0, 0, 0);
         gridPanel.addView(gridName, new LinearLayout.LayoutParams(-1,d(23)));
         gridPanel.addView(grid, new LinearLayout.LayoutParams(-1,0,1));
+        gridHint = label("",10,0xffff9dc6);
+        gridPanel.addView(gridHint,new LinearLayout.LayoutParams(-1,d(18)));
         mini = miniLayout(d(145),d(100));
         viewport.addView(gridPanel,mini);
         gridPanel.setVisibility(GONE);
@@ -74,7 +87,7 @@ final class ScanHud extends FrameLayout {
 
         statusRow = row();
         statusRow.setPadding(d(9),0,d(10),0);
-        statusRow.setBackground(surface(PANEL,EDGE,7));
+        statusRow.setBackground(surface(PANEL,EDGE,22));
         statusDot = new View(host);
         statusDot.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         statusRow.addView(statusDot,new LinearLayout.LayoutParams(d(9),d(9)));
@@ -91,13 +104,20 @@ final class ScanHud extends FrameLayout {
         top.setMargins(d(12),d(9),0,0);
         viewport.addView(statusRow,top);
 
+        library = row();
+        library.setBackground(surface(PANEL,EDGE,18));
+        history=button("录包");replay=button("回放");
+        library.addView(history,slot());library.addView(replay,slot());
+        LayoutParams libraryPos = new LayoutParams(-2,d(39),Gravity.TOP|Gravity.CENTER_HORIZONTAL);
+        libraryPos.topMargin=d(9);viewport.addView(library,libraryPos);
+
         newPointsKey = row();
         newPointsKey.setPadding(d(7), 0, d(8), 0);
         newPointsKey.setBackground(surface(PANEL, 0, 4));
         View swatch = new View(host);
         swatch.setBackgroundColor(AMBER);
         newPointsKey.addView(swatch, new LinearLayout.LayoutParams(d(6), d(6)));
-        TextView keyLabel = label("新加入的点", 11, MUTED);
+        TextView keyLabel = label("新增观测", 11, MUTED);
         keyLabel.setPadding(d(5), 0, 0, 0);
         newPointsKey.addView(keyLabel);
         LayoutParams keyPosition = new LayoutParams(-2, d(22), Gravity.TOP|Gravity.LEFT);
@@ -107,7 +127,21 @@ final class ScanHud extends FrameLayout {
 
         scale = new SceneScale();
         LayoutParams ruler = new LayoutParams(d(90),d(30),Gravity.BOTTOM|Gravity.LEFT);
-        ruler.setMargins(d(13),0,0,d(7)); viewport.addView(scale,ruler);
+        ruler.setMargins(d(16),0,0,d(61)); viewport.addView(scale,ruler);
+        legend = new LinearLayout(host);
+        legend.setOrientation(LinearLayout.VERTICAL);
+        legend.setBackground(surface(0xb509151f,0,8));
+        legend.setPadding(d(5),0,d(5),0);
+        keyTitle=label("",11,WHITE); keyTitle.setGravity(Gravity.LEFT|Gravity.CENTER_VERTICAL);
+        legend.addView(keyTitle,new LinearLayout.LayoutParams(-1,d(20)));
+        swatchBar=new View(host);
+        legend.addView(swatchBar,new LinearLayout.LayoutParams(-1,d(4)));
+        low=label("",10,MUTED);high=label("",10,MUTED);
+        LinearLayout range=row();
+        range.addView(low);range.addView(new View(host),new LinearLayout.LayoutParams(0,1,1));range.addView(high);
+        legend.addView(range,new LinearLayout.LayoutParams(-1,d(18)));
+        LayoutParams legendPos=new LayoutParams(d(compact?80:102),d(44),Gravity.LEFT|Gravity.BOTTOM);
+        legendPos.setMargins(d(11),0,0,d(12));viewport.addView(legend,legendPos);
 
         center = new LinearLayout(host);
         center.setOrientation(LinearLayout.VERTICAL); center.setGravity(Gravity.CENTER);
@@ -122,48 +156,75 @@ final class ScanHud extends FrameLayout {
         alert.setEllipsize(TextUtils.TruncateAt.END);alert.setVisibility(GONE);
         alert.setOnClickListener(v -> statusRow.performClick());
         LayoutParams notice = new LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT);
-        notice.setMargins(d(12),0,d(10),d(8));viewport.addView(alert,notice);
+        notice.setMargins(d(12),0,d(10),d(68));viewport.addView(alert,notice);
 
-        LinearLayout bar = row();bar.setBackgroundColor(0xff1a272d);
-        bar.setPadding(d(9),0,d(10),0);
-        addView(bar,new LayoutParams(-1,d(50),Gravity.BOTTOM));
-        View rule = new View(host); rule.setBackgroundColor(0xff3b4c52);
-        LayoutParams edge = new LayoutParams(-1,d(1),Gravity.BOTTOM);
-        edge.bottomMargin=d(49);addView(rule,edge);
-        cameras=row();bar.addView(cameras);
-        String[] names={"跟随","全图","俯视点云"};
-        MapView.Camera[] targets={MapView.Camera.FOLLOW,MapView.Camera.OVERVIEW,MapView.Camera.PLAN};
+        toolBar = row();
+        toolBar.setBackground(surface(PANEL,EDGE,13));
+        toolBar.setPadding(d(4),0,d(4),0);
+        LayoutParams dock=new LayoutParams(-2,d(46),Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        dock.bottomMargin=d(11);viewport.addView(toolBar,dock);
+        cameras=row();toolBar.addView(cameras);
+        String[] names={"第三人称","跟随","全图","俯视"};
+        MapView.Camera[] targets=MapView.Camera.values();
         for(int i=0;i<names.length;i++){
             TextView b=button(names[i]);modes[i]=b;MapView.Camera target=targets[i];
             cameras.addView(b,slot());
             b.setOnClickListener(v -> {
-                if(target==MapView.Camera.FOLLOW)map.followPose();
+                if(target==MapView.Camera.CHASE)map.chasePose();
+                else if(target==MapView.Camera.FOLLOW)map.followPose();
                 else if(target==MapView.Camera.PLAN)map.planView();
                 else map.overview(false);
                 select(target);
             });
         }
-        modes[1].setContentDescription("全图，长按显示全部回波");
-        modes[1].setOnLongClickListener(v -> {map.overview(true);select(MapView.Camera.OVERVIEW);return true;});
-        roof=button("顶部 已隐藏");bar.addView(roof,slot());
-        roof.setOnClickListener(v -> {hideRoof=!hideRoof;map.setHideRoof(hideRoof);
-            roof.setText(hideRoof?"顶部 已隐藏":"顶部 已显示");roof.setSelected(hideRoof);});
+        modes[2].setContentDescription("全图，长按显示全部回波");
+        modes[2].setOnLongClickListener(v -> {map.overview(true);select(MapView.Camera.OVERVIEW);return true;});
+        View line=new View(host);line.setBackgroundColor(EDGE);
+        cameras.addView(line,new LinearLayout.LayoutParams(d(1),d(18)));
+        palette=button("");icon(palette,HudGlyph.COLOR,WHITE);cameras.addView(palette,slot());
+        roof=button("");cameras.addView(roof,slot());
+        roof.setOnClickListener(v -> {hideRoof=!hideRoof;map.setHideRoof(hideRoof);setRoof();});
+        setRoof();
         frontier=button("");fit=button("适应全图");back=button("返回点云");
-        bar.addView(frontier,slot());bar.addView(fit,slot());
+        toolBar.addView(frontier,slot());toolBar.addView(fit,slot());toolBar.addView(back,slot());
         showFrontiers=host.getPreferences(0).getBoolean("showFrontiers",true);
         setFrontiers();
         frontier.setOnClickListener(v -> {showFrontiers=!showFrontiers;
             host.getPreferences(0).edit().putBoolean("showFrontiers",showFrontiers).apply();setFrontiers();});
         fit.setOnClickListener(v -> grid.fit());back.setOnClickListener(v -> expand(false));
-        bar.addView(new View(host),new LinearLayout.LayoutParams(0,1,1));
-        history=button("录包");replay=button("回放");action=button("开始实扫");
-        for(TextView b:new TextView[]{history,replay,action,back})bar.addView(b,slot());
+        action=button("开始实扫");
+        action.setPadding(d(12),0,d(12),0);
+        LayoutParams actionPos=new LayoutParams(-2,d(46),Gravity.BOTTOM|Gravity.RIGHT);
+        actionPos.setMargins(0,0,d(11),d(11));viewport.addView(action,actionPos);
         back.setContentDescription("收起小地图");
         frontier.setVisibility(GONE);fit.setVisibility(GONE);back.setVisibility(GONE);
-        select(MapView.Camera.FOLLOW);
+        select(MapView.Camera.CHASE);
+
+        dismiss = new View(host);dismiss.setVisibility(GONE);
+        viewport.addView(dismiss,new LayoutParams(-1,-1));
+        picker = new LinearLayout(host);picker.setOrientation(LinearLayout.VERTICAL);
+        picker.setBackground(surface(PANEL,EDGE,13));picker.setPadding(d(8),d(6),d(8),d(6));
+        LinearLayout shades = row();
+        for(int i=0;i<options.length;i++){
+            final int k=i;
+            TextView choice=options[i]=button(colorNames[i]);
+            choice.setOnClickListener(v->{colorIndex=k;applyColors();closePicker();});
+            shades.addView(choice,slot());
+        }
+        picker.addView(shades);
+        fresh=button("");fresh.setOnClickListener(v->{showFresh=!showFresh;applyColors();});
+        picker.addView(fresh,new LinearLayout.LayoutParams(-1,d(40)));
+        LayoutParams popup=new LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        popup.bottomMargin=d(64);popup.leftMargin=d(75);
+        viewport.addView(picker,popup);closePicker();
+        dismiss.setOnClickListener(v->closePicker());
+        palette.setOnClickListener(v->{picker.setVisibility(VISIBLE);dismiss.setVisibility(VISIBLE);});
+        showFresh=host.getPreferences(0).getBoolean("highlightNew",true);
+        colorIndex=host.getPreferences(0).getInt("palette",0);
+        applyColors();
         viewport.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
             int width=Math.max(d(100),Math.min(d(173),(r-l)/5));
-            int height=Math.max(d(56),Math.min(d(110),(b-t)/3));
+            int height=Math.max(d(86),Math.min(d(138),(b-t)*37/100));
             if(mini.width!=width||mini.height!=height){
                 mini=miniLayout(width,height);if(!expanded)gridPanel.setLayoutParams(mini);
             }
@@ -171,6 +232,37 @@ final class ScanHud extends FrameLayout {
         });
     }
 
+    boolean closePicker(){
+        boolean shown=picker.getVisibility()==VISIBLE;
+        picker.setVisibility(GONE);dismiss.setVisibility(GONE);
+        return shown;
+    }
+    private void icon(TextView b,int shape,int color){
+        b.setCompoundDrawables(new HudGlyph(shape,color,d(compact?14:16)),null,null,null);
+        b.setCompoundDrawablePadding(d(4));
+    }
+    private void setRoof(){
+        icon(roof,hideRoof?HudGlyph.CUT:HudGlyph.ROOF,hideRoof?MINT:WHITE);
+        roof.setContentDescription(hideRoof?"显示顶部":"隐藏顶部");
+        roof.setSelected(hideRoof);
+    }
+    private void applyColors(){
+        host.getPreferences(0).edit().putBoolean("highlightNew",showFresh).putInt("palette",colorIndex).apply();
+        map.setColors(colorIndex,showFresh);
+        palette.setText(colorNames[colorIndex]);
+        palette.setContentDescription("点云着色，当前"+colorNames[colorIndex]);
+        for(int i=0;i<options.length;i++){
+            options[i].setTextColor(i==colorIndex?BG:WHITE);
+            options[i].setBackground(i==colorIndex?surface(MINT,0,8):null);
+        }
+        fresh.setText(showFresh?"突出新增观测　开":"突出新增观测　关");
+        fresh.setTextColor(showFresh?AMBER:MUTED);
+        keyTitle.setText(colorNames[colorIndex]);
+        low.setText(colorIndex==0?"地面":colorIndex==1?"远":"暗");
+        high.setText(colorIndex==0?"2.5 m":colorIndex==1?"近":"亮");
+        GradientDrawable shade=new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,colors[colorIndex]);
+        shade.setCornerRadius(d(2));swatchBar.setBackground(shade);
+    }
     private int d(float dp){return Math.round(dp*getResources().getDisplayMetrics().density);}
     private GradientDrawable surface(int color,int border,int radius){
         GradientDrawable g=new GradientDrawable();g.setColor(color);g.setCornerRadius(d(radius));
@@ -182,21 +274,24 @@ final class ScanHud extends FrameLayout {
         v.setGravity(Gravity.CENTER);v.setIncludeFontPadding(false);return v;
     }
     private TextView button(String name){
-        TextView b=label(name,14,MUTED);b.setSingleLine();b.setPadding(d(9),0,d(9),0);
+        TextView b=label(name,compact?12:13,WHITE);b.setSingleLine();b.setPadding(d(compact?6:9),0,d(compact?6:9),0);
         b.setMinWidth(d(43));return b;
     }
-    private LinearLayout.LayoutParams slot(){return new LinearLayout.LayoutParams(-2,d(42));}
+    private LinearLayout.LayoutParams slot(){return new LinearLayout.LayoutParams(-2,d(38));}
     private LayoutParams miniLayout(int w,int h){
         LayoutParams p=new LayoutParams(w,h,Gravity.TOP|Gravity.RIGHT);p.setMargins(0,d(8),d(10),0);return p;
     }
     private void select(MapView.Camera active){
         if(lastCamera==active)return;lastCamera=active;
-        MapView.Camera[] targets={MapView.Camera.FOLLOW,MapView.Camera.OVERVIEW,MapView.Camera.PLAN};
-        for(int i=0;i<3;i++){boolean on=targets[i]==active;modes[i].setSelected(on);
-            modes[i].setBackground(on?surface(0xff384b53,0xff637b84,6):null);
-            modes[i].setTextColor(on?WHITE:MUTED);}
+        for(int i=0;i<modes.length;i++){
+            boolean on=i==active.ordinal();modes[i].setSelected(on);
+            modes[i].setBackground(on?surface(MINT,0,8):null);
+            modes[i].setTextColor(on?BG:WHITE);
+            if(!compact)icon(modes[i],i,on?BG:WHITE);
+        }
     }
     private void setFrontiers(){
+        gridHint.setText(showFrontiers?grid.frontierHint():"补扫提示关");
         grid.setShowFrontiers(showFrontiers);frontier.setText(showFrontiers?"补扫提示 开":"补扫提示 关");
         frontier.setTextColor(showFrontiers?0xffffa2c6:MUTED);
     }
@@ -205,19 +300,24 @@ final class ScanHud extends FrameLayout {
         if(expanded==value||value&&!hasGrid)return;
         expanded=value;grid.setExpanded(value);grid.fit();gridPanel.setClickable(!value);
         gridPanel.setContentDescription(value?null:"放大二维小地图");
-        gridPanel.setLayoutParams(value?new LayoutParams(-1,-1):mini);gridName.setVisibility(value?GONE:VISIBLE);
+        gridPanel.setLayoutParams(value?new LayoutParams(-1,-1):mini);gridName.setVisibility(value?GONE:VISIBLE);gridHint.setVisibility(value?GONE:VISIBLE);
         frontier.setVisibility(value?VISIBLE:GONE);fit.setVisibility(value?VISIBLE:GONE);back.setVisibility(value?VISIBLE:GONE);
         setControlVisibility();
     }
     private void setControlVisibility(){
         boolean busy="starting".equals(phase)||"recording".equals(phase)||"saving".equals(phase);
         boolean camera=!expanded&&!"starting".equals(phase);
-        cameras.setVisibility(camera?VISIBLE:GONE);roof.setVisibility(camera?VISIBLE:GONE);
+        cameras.setVisibility(camera?VISIBLE:GONE);toolBar.setVisibility(camera||expanded?VISIBLE:GONE);
+        if(!camera)closePicker();
+        library.setVisibility(!busy&&!expanded?VISIBLE:GONE);
+        if(!camera)legend.setVisibility(GONE);
         history.setVisibility(!busy&&!expanded?VISIBLE:GONE);replay.setVisibility(!busy&&!expanded?VISIBLE:GONE);
-        action.setVisibility(expanded?GONE:VISIBLE);
+        action.setVisibility(expanded&&!busy?GONE:VISIBLE);
     }
     void showGrid(GridPreview.Frame frame){
         grid.setFrame(frame);hasGrid=true;gridPanel.setVisibility(VISIBLE);
+        gridName.setText(frame.geometry==null?"二维通行图　↗":"二维通行图　"+Math.round(frame.geometry.resolution*100)+" cm　↗");
+        setFrontiers();
     }
     void clearGrid(){
         if(expanded)expand(false);
@@ -236,10 +336,13 @@ final class ScanHud extends FrameLayout {
         receivedAt=SystemClock.elapsedRealtime();
         warning="offline".equals(stage)||"failed".equals(stage);
         boolean busy="recording".equals(stage)||"starting".equals(stage);
-        if(changed || shownIndicator == 0 || actionEnabled != action.isEnabled()) {
+        if(changed || action.getBackground()==null || actionEnabled != action.isEnabled()) {
             actionEnabled = action.isEnabled();
-            action.setBackground(surface(busy?0xff3c302e:0xffdceae2,busy?0xff855f50:0,7));
-        action.setTextColor(!action.isEnabled()?0xff899c99:busy?0xfff7c5b1:0xff203633);
+            action.setBackground(surface(busy?0xffdb5148:MINT,0,11));
+            action.setTextColor(busy?0xffffffff:BG);
+            action.setAlpha(actionEnabled?1f:.6f);
+            if(busy)icon(action,HudGlyph.STOP,0xffffffff);
+            else action.setCompoundDrawables(null,null,null,null);
         }
         if(changed)setControlVisibility();
     }
@@ -269,7 +372,7 @@ final class ScanHud extends FrameLayout {
             }
             if(poses==0)hint="等待首个位姿";
             else if(now<moveCueUntil)hint="可以移动";
-        }else if(saving){title=live?"正在保存":"正在结束回放";hint=info.optString("detail",title);}
+        }else if(saving){title=live||info.optString("source").startsWith("external-")?"正在保存":"正在结束回放";hint=info.optString("detail",title);}
         else if(ready){title=synced?"已保存地图":syncFailed?"成图待同步":!requested.isEmpty()?"载入已保存地图":"录包已保存";}
         else if("idle".equals(phase)&&poses==0){headline="准备建图";sub="树莓派已连接";}
         StringBuilder streams=new StringBuilder(),stale=new StringBuilder();
@@ -289,11 +392,14 @@ final class ScanHud extends FrameLayout {
             hint=transfer.startsWith("手机已保存 ")?"录包已存到手机":transfer;
         if(expanded){title="二维通行图";hint="";headline="";}
         String elapsedText="";
+        if(expanded&&showFrontiers) elapsedText=grid.frontierHint();
         if(run&&!expanded){
             int sec=elapsed+(int)Math.min(2,(now-receivedAt)/1000);
             elapsedText=duration>0? time(Math.min(duration,sec))+" / "+time(duration):time(sec);
         }
-        newPointsKey.setVisibility(run && !expanded && points>0 ? VISIBLE : GONE);
+        legend.setVisibility(!expanded && !starting && points>0 && getWidth()>=d(560) ? VISIBLE:GONE);
+        if(hasGrid&&!grid.hasFrame())gridHint.setText("等待新帧");
+        newPointsKey.setVisibility(showFresh && run && !expanded && points>0 ? VISIBLE : GONE);
         badge.setText(title);clock.setText(elapsedText);clock.setVisibility(elapsedText.isEmpty()?GONE:VISIBLE);
         int indicator=trouble?AMBER:run||synced?MINT:MUTED;
         if(indicator!=shownIndicator){statusDot.setBackground(surface(indicator,0,8));shownIndicator=indicator;}
@@ -309,7 +415,7 @@ final class ScanHud extends FrameLayout {
                 +String.format(Locale.CHINA,"\n%,d 点　%,d 个位姿",points,poses)
                 +"\n点云预览　"+link+(info.optString("id").isEmpty()?"":"\n录包　"+info.optString("id"))
                 +(hasGrid?"\n"+gridStatus:"")+(transfer.isEmpty()?"":"\n"+transfer)
-                +"\n\n白线　最近轨迹　　青绿箭头　行进方向\n琥珀色　刚加入预览的点　　◇　起点";
+                +"\n\n白线　最近轨迹　　黄绿箭头　行进方向\n橙色　刚加入预览的点　　◇　起点";
         if(headline.isEmpty()){center.setVisibility(GONE);}else{
             big.setText(headline);big.setTextSize(starting&&info.optInt("still_seconds",-1)>0?50:27);
             prompt.setText(sub);center.setVisibility(VISIBLE);

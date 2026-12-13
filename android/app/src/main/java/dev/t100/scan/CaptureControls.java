@@ -248,7 +248,7 @@ final class CaptureControls {
 
     void refreshGrid() {
         boolean savedReplay = source.startsWith("saved-");
-        String id = "live".equals(source) || savedReplay ? sessionId : "";
+        String id = "live".equals(source) || savedReplay || source.startsWith("external-") ? sessionId : "";
         String target = id.isEmpty() ? "" : source + "/" + id;
         if (!target.equals(gridTarget)) {
             gridTarget = target;
@@ -293,7 +293,8 @@ final class CaptureControls {
                             if (bitmap == null) throw new IOException("Invalid grid image");
                             GridGeometry geometry = GridGeometry.read(c.getHeaderField("X-T100-Grid-Geometry"),
                                     id, finished, bitmap.getWidth(), bitmap.getHeight());
-                            frame = GridPreview.prepare(bitmap, geometry);
+                            if (geometry != null || finished) frame = GridPreview.prepare(bitmap, geometry);
+                            else message = "等待本次扫描的栅格坐标";
                         }
                     } else {
                         throw new IOException("Grid HTTP " + code);
@@ -323,7 +324,7 @@ final class CaptureControls {
                     }
                     context.setGridStatus(info);
                 }
-                nextGridRead = SystemClock.elapsedRealtime() + (finished ? 10000 : 1800);
+                nextGridRead = SystemClock.elapsedRealtime() + (finished ? 10000 : 1000);
             });
         });
     }

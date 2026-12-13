@@ -19,7 +19,7 @@ import java.util.List;
 
 /** Draw the Pi's trinary occupancy grid with crisp cells, fit-to-view, pinch and pan. */
 final class GridPreview extends View {
-    private static final int DARK = 0xff142027, FREE = 0xff304a56, OBSTACLE = 0xffdaebf0;
+    private static final int DARK = 0xff0b1921, FREE = 0xff365a64, OBSTACLE = 0xffd1e5de;
     private static final int RECENT_POSES = 256;
     private static final long RECENT_MS = 10_000;
     static final class Frame {
@@ -27,11 +27,14 @@ final class GridPreview extends View {
         final GridGeometry geometry;
         final List<float[]> openings;
         final Path[] contours;
+        final int free, occupied;
 
-        Frame(Bitmap image, GridGeometry geometry, List<float[]> openings) {
+        Frame(Bitmap image, GridGeometry geometry, List<float[]> openings, int free, int occupied) {
             this.image = image;
             this.geometry = geometry;
             this.openings = openings;
+            this.free = free;
+            this.occupied = occupied;
             contours = new Path[openings.size()];
             for (int i = 0; i < contours.length; i++) {
                 float[] xy = openings.get(i);
@@ -49,9 +52,8 @@ final class GridPreview extends View {
     private final Paint edgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Matrix imageToScreen = new Matrix();
     private final Path screenEdge = new Path();
-    private final int[] selected = new int[GridFrontiers.LIMIT];
-    private final float[] distances = new float[GridFrontiers.LIMIT], markerPixel = new float[2];
-    private float lastSelectionX = Float.NaN, lastSelectionY;
+    private List<GridFrontiers.Opening> suggestions = Collections.emptyList();
+    private int frontierCount;
     private final float density;
     private final DashPathEffect smallDash, fullDash;
     private boolean showFrontiers = true;
@@ -113,19 +115,23 @@ final class GridPreview extends View {
         int[] pixels = new int[width*height];
         source.getPixels(pixels, 0, width, 0, 0, width, height);
         byte[] cells = geometry == null ? null : new byte[pixels.length];
+        int free = 0, occupied = 0;
         for (int i = 0; i < pixels.length; i++) {
             int gray = pixels[i] & 255; // RGB_565 can round 205/254 slightly.
             byte cell = gray > 235 ? GridFrontiers.FREE : gray < 64 ? GridFrontiers.WALL : GridFrontiers.UNKNOWN;
             if (cells != null) cells[i] = cell;
+            if (cell == GridFrontiers.FREE) free++;
+            else if (cell == GridFrontiers.WALL) occupied++;
             pixels[i] = cell == GridFrontiers.FREE ? FREE : cell == GridFrontiers.WALL ? OBSTACLE : DARK;
         }
         Bitmap screen = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
         List<float[]> openings = cells == null ? Collections.emptyList() :
                 GridFrontiers.find(cells, width, height, geometry.resolution);
-        return new Frame(screen, geometry, openings);
+        return new Frame(screen, geometry, openings, free, occupied);
     }
 
     void setFrame(Frame value) {
+        Frame previous = frame;
         frame = value;
         GridGeometry geometry = frame == null ? null : frame.geometry;
         if (geometry != null) {
@@ -134,8 +140,18 @@ final class GridPreview extends View {
             float ox = (float)geometry.originX, oy = (float)geometry.originY;
             worldToImage.setValues(new float[]{c, s, -c*ox-s*oy, s, -c, geometry.height-s*ox+c*oy, 0, 0, 1});
         }
-        lastSelectionX = Float.NaN;
-        selectOpenings();
+        frontierCount = 0;
+        if (geometry == null) suggestions = Collections.emptyList();
+        else {
+            if (previous == null || previous.geometry == null
+                    || !geometry.scanId.equals(previous.geometry.scanId)
+                    || geometry.live != previous.geometry.live) suggestions = Collections.emptyList();
+            double extent = geometry.height * geometry.resolution;
+            suggestions = GridFrontiers.stabilize(frame.openings, geometry.resolution,
+                    geometry.originX - extent*Math.sin(geometry.yaw),
+                    geometry.originY + extent*Math.cos(geometry.yaw), geometry.yaw, geometry.live, suggestions);
+            for (GridFrontiers.Opening p : suggestions) if (p.active) frontierCount++;
+        }
         invalidate();
     }
 
@@ -148,7 +164,6 @@ final class GridPreview extends View {
         tailStart = 0;
         tailSize = 0;
         route.rewind();
-        lastSelectionX = Float.NaN;
         invalidate();
     }
 
@@ -176,7 +191,6 @@ final class GridPreview extends View {
                 else tailStart = (tailStart + 1) % RECENT_POSES;
             }
         }
-        selectOpenings();
         invalidate();
     }
 
@@ -185,23 +199,15 @@ final class GridPreview extends View {
         return frame.geometry.live ? trackId.isEmpty() : frame.geometry.scanId.equals(trackId);
     }
 
-    private void selectOpenings() {
-        if (!registered()) return;
-        if (!Float.isNaN(lastSelectionX) && Math.hypot(x-lastSelectionX, y-lastSelectionY) < 0.20) return;
-        markerPixel[0] = x; markerPixel[1] = y;
-        worldToImage.mapPoints(markerPixel);
-        GridFrontiers.nearest(frame.openings, markerPixel[0], markerPixel[1],
-                frame.geometry.resolution, selected, distances);
-        lastSelectionX = x;
-        lastSelectionY = y;
-    }
-
     void setShowFrontiers(boolean value) {
         showFrontiers = value;
         invalidate();
     }
 
-    boolean hasFrontiers() { return registered() && selected[0] >= 0; }
+    String frontierHint() {
+        return frame == null ? "等待新帧" : GridFrontiers.hint(frontierCount, frame.free, frame.occupied);
+    }
+    boolean hasFrame() { return frame != null; }
 
     void setExpanded(boolean value) {
         expanded = value;
@@ -218,7 +224,8 @@ final class GridPreview extends View {
     @Override protected void onDraw(Canvas canvas) {
         if (frame == null) return;
         Bitmap bitmap = frame.image;
-        float scale = zoom * Math.min((float)getWidth() / bitmap.getWidth(), (float)getHeight() / bitmap.getHeight());
+        float available = expanded ? Math.max(getHeight() * .55f, getHeight() - 124 * density) : getHeight();
+        float scale = zoom * Math.min((float)getWidth() / bitmap.getWidth(), available / bitmap.getHeight());
         float w = scale * bitmap.getWidth(), h = scale * bitmap.getHeight();
         float maxX = Math.max(0, (w - getWidth()) / 2), maxY = Math.max(0, (h - getHeight()) / 2);
         offsetX = Math.max(-maxX, Math.min(maxX, offsetX));
@@ -226,20 +233,28 @@ final class GridPreview extends View {
         float left = (getWidth() - w) / 2 + offsetX, top = (getHeight() - h) / 2 + offsetY;
         bounds.set(left, top, left + w, top + h);
         canvas.drawBitmap(bitmap, null, bounds, paint);
-        if (!registered()) return;
         int save = canvas.save();
         canvas.clipRect(bounds);
-        if (showFrontiers && hasFrontiers()) {
+        if (showFrontiers && frontierCount > 0) {
             imageToScreen.setScale(scale, scale);
             imageToScreen.postTranslate(left, top);
-            edgePaint.setPathEffect(expanded ? fullDash : smallDash);
-            edgePaint.setStrokeWidth((expanded ? 1.7f : 1.3f) * density);
-            for (int index : selected) {
-                if (index < 0) break;
-                frame.contours[index].transform(imageToScreen, screenEdge);
+            for (GridFrontiers.Opening p : suggestions) {
+                if (!p.active) continue;
+                frame.contours[p.index].transform(imageToScreen, screenEdge);
+                double near = expanded ? 1 : .62 + .38/(1+Math.exp(Math.hypot(p.x-x,p.y-y)-4));
+                edgePaint.setColor(0xaa170e22);
+                edgePaint.setAlpha((int)(170*near));
+                edgePaint.setPathEffect(null);
+                edgePaint.setStrokeWidth((expanded ? 5 : 3.3f)*density);
+                canvas.drawPath(screenEdge, edgePaint);
+                edgePaint.setColor(0xffff8fbf);
+                edgePaint.setAlpha((int)(255*near));
+                edgePaint.setPathEffect(expanded ? fullDash : smallDash);
+                edgePaint.setStrokeWidth((expanded ? 2.9f : 2)*density);
                 canvas.drawPath(screenEdge, edgePaint);
             }
         }
+        if (!registered()) { canvas.restoreToCount(save); return; }
         canvas.translate(left, top);
         canvas.scale(scale, scale);
         canvas.concat(worldToImage);
@@ -289,16 +304,17 @@ final class GridPreview extends View {
         float norm = (float)Math.hypot(headingX, headingY);
         if (norm < 0.05f) symbol.addCircle(x, y, .40f * recentWidth, Path.Direction.CW);
         else {
-            float scale = PoseArrow.scaleForStroke(recentWidth);
+            float scale = 1.225f * recentWidth;
             float dx = scale * headingX / norm, dy = scale * headingY / norm;
-            float rearX = x + PoseArrow.WING_BACK * dx, rearY = y + PoseArrow.WING_BACK * dy;
-            symbol.moveTo(x + PoseArrow.TIP * dx, y + PoseArrow.TIP * dy);
-            symbol.lineTo(rearX - PoseArrow.HALF_WIDTH * dy, rearY + PoseArrow.HALF_WIDTH * dx);
-            symbol.lineTo(x + PoseArrow.NOTCH * dx, y + PoseArrow.NOTCH * dy);
-            symbol.lineTo(rearX + PoseArrow.HALF_WIDTH * dy, rearY - PoseArrow.HALF_WIDTH * dx);
+            for (int i=0; i<PoseArrow.SHAPE.length; i+=2) {
+                float u=PoseArrow.SHAPE[i], v=PoseArrow.SHAPE[i+1];
+                float px=x+u*dx-v*dy, py=y+u*dy+v*dx;
+                if (i==0) symbol.moveTo(px,py);
+                else symbol.lineTo(px,py);
+            }
             symbol.close();
         }
-        drawSymbol(canvas, 0xff3ef0c8, recentWidth);
+        drawSymbol(canvas, 0xffb9ff55, recentWidth);
     }
 
     private void drawSymbol(Canvas canvas, int color, float strokeWidth) {

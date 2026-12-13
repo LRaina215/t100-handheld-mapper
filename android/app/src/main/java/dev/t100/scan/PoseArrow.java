@@ -1,137 +1,78 @@
 package dev.t100.scan;
 
-import android.opengl.Matrix;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
-
 import static android.opengl.GLES20.*;
 
-/** A solid travel marker: local +X follows the horizontal track and +Z stays up in the map. */
+/** A bevelled arrow with a clear shaft and a constant on-screen width, even in perspective. */
 final class PoseArrow {
-    static final float TIP = .98f, WING_BACK = -.69f, HALF_WIDTH = .52f, NOTCH = -.265f;
+    static final float[] SHAPE = {2.16f,0, -.04f,-1, .10f,-.40f, -1.15f,-.40f,
+                                 -1.36f,0, -1.15f,.40f, .10f,.40f, -.04f,1};
+    private static final int OUTLINE = 0x071117, LIGHT = 0xb9ff55, SHADE = 0x51ce80;
+    private final FloatBuffer mesh = ByteBuffer.allocateDirect(160 * 5 * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer();
+    private int program, position, color, origin, direction, pixelScale;
 
-    // The same plan silhouette follows the line weight in the GL view and the Canvas inset.
-    static float scaleForStroke(float strokeWidth) {
-        return 1.45f * strokeWidth / (2 * HALF_WIDTH);
+    private void put(float x, float y, int rgb) {
+        mesh.put(x).put(y).put((rgb>>16)/255f).put(((rgb>>8)&255)/255f).put((rgb&255)/255f);
     }
-    // Both sections start at the narrow upper spine. The swept trailing edge makes
-    // a deep V around the pose, so the two wings remain distinct from the rear.
-    private static final float[][] MID = {
-        {.02f,.035f,.235f}, {.02f,-.035f,.235f}, {.02f,-.24f,.045f},
-        {.02f,-.29f,-.012f}, {.02f,-.26f,-.076f}, {.02f,0,-.158f},
-        {.02f,.26f,-.076f}, {.02f,.29f,-.012f}, {.02f,.24f,.045f}
-    };
-    private static final float[][] TAIL = {
-        {-.26f,.035f,.16f}, {-.26f,-.035f,.16f}, {-.62f,-.46f,.035f},
-        {WING_BACK,-HALF_WIDTH,-.015f}, {-.64f,-.46f,-.088f}, {-.24f,0,-.12f},
-        {-.64f,.46f,-.088f}, {WING_BACK,HALF_WIDTH,-.015f}, {-.62f,.46f,.035f}
-    };
-    private static final int STRIDE = 7 * Float.BYTES;
-    private final float[] model = new float[16], mvp = new float[16], mv = new float[16];
-    private int program, vbo, count, position, normal, material, transform, modelView, outline;
 
     void create() {
-        String vertex = "attribute vec3 pos, norm; attribute float finish; uniform mat4 mvp, mv; uniform float border;"
-                + "varying vec3 color; void main(){"
-                + "gl_Position=mvp*vec4(pos*mix(1.0,1.075,border),1.0);"
-                + "vec3 n=normalize(mat3(mv)*norm);"
-                + "float light=max(dot(n,vec3(-0.45,0.65,0.61)),0.0);"
-                + "vec3 teal=mix(vec3(0.055,0.50,0.55),vec3(0.24,0.96,0.77),clamp(0.32+0.68*norm.z,0.0,1.0));"
-                + "vec3 face=teal*(0.67+0.43*light)+vec3(0.13)*pow(light,4.0);"
-                + "if(finish>2.5) face=mix(vec3(0.26,0.76,0.67),vec3(0.54,0.94,0.79),light);"
-                + "else if(finish>1.5) face=vec3(0.105,0.64,0.60)*(0.74+0.39*light);"
-                + "else if(finish>0.5) face=vec3(0.76,0.98,0.86)*(0.85+0.18*light);"
-                + "face=mix(face,vec3(0.73,1.0,0.88),0.22*smoothstep(0.38,0.98,pos.x));"
-                + "color=mix(face,vec3(0.035,0.13,0.15),border);}";
-        program = MapView.program(vertex,
-                "precision mediump float; varying vec3 color; void main(){gl_FragColor=vec4(color,1.0);}");
-        position = glGetAttribLocation(program, "pos");
-        normal = glGetAttribLocation(program, "norm");
-        material = glGetAttribLocation(program, "finish");
-        transform = glGetUniformLocation(program, "mvp");
-        modelView = glGetUniformLocation(program, "mv");
-        outline = glGetUniformLocation(program, "border");
+        program = MapView.program(
+                "attribute vec2 pos; attribute vec3 shade; varying vec3 c;"
+                + "uniform vec2 origin, direction, unit; void main(){"
+                + "vec2 p=direction*pos.x+vec2(-direction.y,direction.x)*pos.y;"
+                + "gl_Position=vec4(origin+unit*p,0.,1.);c=shade;}",
+                "precision mediump float; varying vec3 c; void main(){gl_FragColor=vec4(c,1.);}");
+        position = glGetAttribLocation(program,"pos");
+        color = glGetAttribLocation(program,"shade");
+        origin = glGetUniformLocation(program,"origin");
+        direction = glGetUniformLocation(program,"direction");
+        pixelScale = glGetUniformLocation(program,"unit");
 
-        FloatBuffer mesh = ByteBuffer.allocateDirect(TAIL.length * 6 * 3 * STRIDE)
-                .order(ByteOrder.nativeOrder()).asFloatBuffer();
-        float[] rear = {NOTCH,0,.015f}, tip = {TIP,0,.015f};
-        for (int i = 0; i < MID.length; i++) {
-            int j = (i+1) % MID.length;
-            float finish = i == 0 ? 1f : 0f;
-            // The pale upper lip carries the ridge around the back of the two wings.
-            float[] innerA = rearLip(TAIL[i], rear), innerB = rearLip(TAIL[j], rear);
-            float rim = i == 0 ? 1f : (i == 1 || j == 0) ? 3f : 2f;
-            triangle(mesh, rear, innerB, innerA, 2f);
-            triangle(mesh, innerA, innerB, TAIL[j], rim);
-            triangle(mesh, innerA, TAIL[j], TAIL[i], rim);
-            triangle(mesh, TAIL[i], TAIL[j], MID[j], finish);
-            triangle(mesh, TAIL[i], MID[j], MID[i], finish);
-            triangle(mesh, MID[i], MID[j], tip, finish);
+        mesh.clear();
+        for (int i=0; i<SHAPE.length; i+=2) {
+            int j=(i+2)%SHAPE.length;
+            float x=SHAPE[i], y=SHAPE[i+1], a=SHAPE[j], b=SHAPE[j+1];
+            float r=.19f/(float)Math.hypot(b-y,a-x), u=(y-b)*r, v=(a-x)*r;
+            put(x+u,y+v,OUTLINE);put(x-u,y-v,OUTLINE);put(a+u,b+v,OUTLINE);
+            put(a+u,b+v,OUTLINE);put(x-u,y-v,OUTLINE);put(a-u,b-v,OUTLINE);
+            put(x-.18f,y,OUTLINE);put(x,y-.18f,OUTLINE);put(x+.18f,y,OUTLINE);
+            put(x-.18f,y,OUTLINE);put(x,y+.18f,OUTLINE);put(x+.18f,y,OUTLINE);
         }
+        for (int sign : new int[]{-1,1}) {
+            int face=sign < 0 ? SHADE : LIGHT;
+            put(2.16f,0,face); put(-.04f,sign,face); put(.10f,.40f*sign,face);
+            put(2.16f,0,face); put(.10f,.40f*sign,face); put(-1.36f,0,face);
+            put(-1.36f,0,face); put(.10f,.40f*sign,face); put(-1.15f,.40f*sign,face);
+        }
+        put(-1.18f,.13f,0xefffd8);put(1.8f,0,0xefffd8);put(-1.24f,-.065f,0xefffd8);
         mesh.flip();
-        count = mesh.remaining() / 7;
-        int[] names = new int[1];
-        glGenBuffers(1,names,0);
-        vbo = names[0];
-        glBindBuffer(GL_ARRAY_BUFFER,vbo);
-        glBufferData(GL_ARRAY_BUFFER,mesh.remaining()*Float.BYTES,mesh,GL_STATIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER,0);
     }
 
-    private static float[] rearLip(float[] edge, float[] center) {
-        return new float[]{.82f*edge[0]+.18f*center[0], .82f*edge[1]+.18f*center[1],
-                           .82f*edge[2]+.18f*center[2]};
-    }
-
-    private static void triangle(FloatBuffer mesh,float[] a,float[] b,float[] c,float finish) {
-        float ux=b[0]-a[0], uy=b[1]-a[1], uz=b[2]-a[2];
-        float vx=c[0]-a[0], vy=c[1]-a[1], vz=c[2]-a[2];
-        float nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
-        float length=(float)Math.sqrt(nx*nx+ny*ny+nz*nz);
-        for(float[] p:new float[][]{a,b,c}) mesh.put(p).put(nx/length).put(ny/length).put(nz/length).put(finish);
-    }
-
-    void draw(float[] pose, TravelHeading heading, float[] vp, float[] view, float projectionY, int height, float trackPixels) {
-        float clipW = vp[3]*pose[0] + vp[7]*pose[1] + vp[11]*pose[2] + vp[15];
-        if (height <= 0 || projectionY <= 0 || clipW <= .001f) return;
-        Matrix.setIdentityM(model,0);
-        model[0] = heading.x();  model[1] = heading.y();
-        model[4] = -heading.y(); model[5] = heading.x();
-        model[12]=pose[0]; model[13]=pose[1]; model[14]=pose[2];
-        float scale = scaleForStroke(trackPixels) * (2 * clipW / (projectionY * height));
-        Matrix.scaleM(model,0,scale,scale,scale);
-        Matrix.multiplyMM(mvp,0,vp,0,model,0);
-        Matrix.multiplyMM(mv,0,view,0,model,0);
-
+    void draw(float[] pose, TravelHeading heading, float[] vp, int width, int height, float stroke) {
+        float w = vp[3]*pose[0] + vp[7]*pose[1] + vp[11]*pose[2] + vp[15];
+        if (width <= 0 || height <= 0 || w <= .001f) return;
+        float x = (vp[0]*pose[0] + vp[4]*pose[1] + vp[8]*pose[2] + vp[12])/w;
+        float y = (vp[1]*pose[0] + vp[5]*pose[1] + vp[9]*pose[2] + vp[13])/w;
+        // Project a direction, including the perspective divide, without an arbitrary look-ahead.
+        float dw = vp[3]*heading.x() + vp[7]*heading.y();
+        float dx = width*(vp[0]*heading.x() + vp[4]*heading.y() - x*dw);
+        float dy = height*(vp[1]*heading.x() + vp[5]*heading.y() - y*dw);
+        float len = (float)Math.hypot(dx,dy);
+        if (len < .0001f) return;
+        glDisable(GL_DEPTH_TEST);
         glUseProgram(program);
-        glUniformMatrix4fv(transform,1,false,mvp,0);
-        glUniformMatrix4fv(modelView,1,false,mv,0);
-        glBindBuffer(GL_ARRAY_BUFFER,vbo);
+        glUniform2f(origin,x,y);
+        glUniform2f(direction,dx/len,dy/len);
+        glUniform2f(pixelScale,2.35f*stroke/width,2.35f*stroke/height);
         glEnableVertexAttribArray(position);
-        glEnableVertexAttribArray(normal);
-        glEnableVertexAttribArray(material);
-        glVertexAttribPointer(material,1,GL_FLOAT,false,STRIDE,6*Float.BYTES);
-        glVertexAttribPointer(position,3,GL_FLOAT,false,STRIDE,0);
-        glVertexAttribPointer(normal,3,GL_FLOAT,false,STRIDE,3*Float.BYTES);
-
-        // Draw last as a pose annotation. Its faces self-occlude even against a dense wall.
-        glDepthMask(true);
-        glClear(GL_DEPTH_BUFFER_BIT);
-        glEnable(GL_DEPTH_TEST);
-        glEnable(GL_CULL_FACE);
-        glCullFace(GL_FRONT);
-        glDepthMask(false);
-        glUniform1f(outline,1);
-        glDrawArrays(GL_TRIANGLES,0,count);
-        glCullFace(GL_BACK);
-        glDepthMask(true);
-        glUniform1f(outline,0);
-        glDrawArrays(GL_TRIANGLES,0,count);
-        glDisable(GL_CULL_FACE);
+        glEnableVertexAttribArray(color);
+        mesh.position(0); glVertexAttribPointer(position,2,GL_FLOAT,false,20,mesh);
+        mesh.position(2); glVertexAttribPointer(color,3,GL_FLOAT,false,20,mesh);
+        glDrawArrays(GL_TRIANGLES,0,mesh.limit()/5);
         glDisableVertexAttribArray(position);
-        glDisableVertexAttribArray(normal);
-        glDisableVertexAttribArray(material);
-        glBindBuffer(GL_ARRAY_BUFFER,0);
+        glDisableVertexAttribArray(color);
     }
 }

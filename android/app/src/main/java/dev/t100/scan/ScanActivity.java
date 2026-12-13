@@ -67,6 +67,7 @@ public final class ScanActivity extends Activity {
     @Override protected void onDestroy(){ capture.destroy(); super.onDestroy(); }
 
     @Override public void onBackPressed() {
+        if (hud.closePicker()) return;
         if (hud.isExpanded()) hud.expand(false);
         else super.onBackPressed();
     }
@@ -80,7 +81,10 @@ public final class ScanActivity extends Activity {
 
     void captureStatus(String stage, JSONObject info, String transfer) {
         String id = info == null ? "" : info.optString("id");
-        if ("recording".equals(stage) || "starting".equals(stage)) liveScanId = id;
+        if ("recording".equals(stage) || "starting".equals(stage)) {
+            if (!id.equals(liveScanId)) map.chasePose();
+            liveScanId = id;
+        }
         if ("idle".equals(stage)) liveScanId = "";
         if (!"offline".equals(stage)) {
             holdScene = "saving".equals(stage) || ("ready".equals(stage)

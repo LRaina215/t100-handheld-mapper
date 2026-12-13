@@ -22,6 +22,7 @@ from zipfile import BadZipFile, ZipFile, ZIP_STORED
 
 import yaml
 
+from offline_scan import registered_replays
 from radar_standby import stop_live_lidar
 
 ROOT = Path.home() / 't100-replay'
@@ -323,6 +324,7 @@ class Capture:
 
     def replay_menu(self):
         choices = {key: item[0] for key, item in self.saved_replays().items()}
+        choices.update({key: Replay(*args) for key, args in registered_replays().items()})
         choices.update({key: item for key, item in REPLAYS.items() if item.available()})
         return [{'source': key, 'title': item.title, 'seconds': item.seconds} for key, item in choices.items()]
 
@@ -424,9 +426,16 @@ class Capture:
                 return self.public()
             if free_bytes() < 2 * MIN_FREE:
                 raise ValueError('树莓派可用空间不足 2 GiB')
-            if not isinstance(source, str) or (source not in REPLAYS and source != 'live'):
+            if not isinstance(source, str):
                 raise ValueError('未知的扫描来源')
             replay = REPLAYS.get(source)
+            if source.startswith('external-'):
+                args = registered_replays().get(source)
+                if not args:
+                    raise ValueError('该录包已移除或内容已更改，请在 Pi 上重新登记')
+                replay = Replay(*args)
+            if replay is None and source != 'live':
+                raise ValueError('未知的扫描来源')
             host = None
             if replay is not None:
                 if not replay.available():
@@ -446,7 +455,7 @@ class Capture:
                                     frontend=replay.frontend)
             self.set(state='starting', detail='正在连接雷达，请保持设备静止' if source == 'live'
                      else '正在准备回放')
-            self.worker = threading.Thread(target=self.run, args=(SCANS/name, source, host))
+            self.worker = threading.Thread(target=self.run, args=(SCANS/name, source, host, replay))
             self.worker.start()
             return self.public()
 
@@ -460,11 +469,10 @@ class Capture:
                 self.cancel.set()
             return self.public()
 
-    def run(self, folder, source, host):
+    def run(self, folder, source, host, replay):
         recorder = mapper = input_proc = grid = None
         reason = ''
         interruptions = set()
-        replay = REPLAYS.get(source)
         try:
             if source == 'live':
                 with (folder/'lidar-setup.log').open('w') as log:
@@ -479,6 +487,7 @@ class Capture:
                     raise RuntimeError('T100 全周扫描初始化失败，请检查 Pi 的雷达日志')
                 if self.cancel.is_set():
                     raise RuntimeError('扫描已在启动阶段取消')
+            if source == 'live' or source.startswith('external-'):
                 grid = grid_worker(folder, '--live')
             if replay is not None and replay.frontend == 'KISS-ICP':
                 mapper = child(folder, 'slam', str(ROOT/'public/tools/venv/bin/python'),
@@ -590,6 +599,8 @@ class Capture:
 
     def finalize(self, folder, source, reason):
         stage = folder/'scan.zip.part'
+        external = source == 'offline' or source.startswith('external-')
+        level = source == 'live' or external
         try:
             bag = folder/'bag'
             counts = topics_in(bag)
@@ -604,16 +615,19 @@ class Capture:
                 raise RuntimeError('空间不足以打包，原始录包保留在树莓派')
             if counts.get('/cloud_registered') and counts.get('/Odometry'):
                 self.set(detail=reason or '正在重建 PCD')
-                exporter = child(folder, 'export', 'python3', str(ROOT/'bag_to_pcd.py'),
+                script = Path(__file__).with_name('bag_to_pcd.py')
+                if not external or not script.is_file():
+                    script = ROOT/'bag_to_pcd.py'
+                exporter = child(folder, 'export', 'python3', str(script),
                                  str(bag), str(folder/'map.pcd'), '--traj', str(folder/'trajectory.csv'),
                                  '--voxel', str(MAP_VOXEL_M), '--max-map-points','1200000','--stats',str(folder/'map-stats.json'),
-                                 *(['--level-to-gravity'] if source == 'live' else []))
+                                 *(['--level-to-gravity'] if level else []))
                 has_map = exporter.wait() == 0 and all((folder/name).is_file() for name in
                                                        ('map.pcd','map-stats.json','trajectory.csv'))
-                if source == 'live' and not has_map:
+                if level and not has_map:
                     reason = ' · '.join(filter(None, [reason, '已保留原始录包，重力对齐地图未生成']))
             has_grid = False
-            if source == 'live' and has_map:
+            if level and has_map:
                 self.set(detail='正在按最终调平方向保存二维图')
                 grid = grid_worker(folder, '--finalize')
                 has_grid = grid.wait() == 0 and all((folder/name).is_file() for name in GRID_FILES)
@@ -621,7 +635,8 @@ class Capture:
                     reason = ' · '.join(filter(None, [reason, '二维图未生成，PCD 和录包已保留']))
             if not has_grid:
                 (folder/'live-grid.png').unlink(missing_ok=True)
-            self.set(detail=reason or '正在打包，完成后手机会自动下载')
+            self.set(detail=reason or ('正在保存离线建图 ZIP' if source == 'offline'
+                                       else '正在打包，完成后手机会自动下载'))
             report = {'id': folder.name, 'source': source, 'topics': counts,
                       'frontend': self.session.get('frontend', 'FAST-LIO'),
                       'map': has_map, 'grid': has_grid, 'note': reason}

@@ -41,6 +41,10 @@ def measure_window(samples, poses, quiet, moving):
     q = (1-w)*q0 + w*q1
     q /= np.linalg.norm(q, axis=1, keepdims=True)
     accel = apply_quaternion(q, a[:, 1:4])
+    # Match PreviewGravity for Livox bags whose driver stores acceleration
+    # in g. Keep the original IMU recording and native T100 m/s² untouched.
+    if .93 < np.median(np.linalg.norm(accel, axis=1)) < 1.07:
+        accel *= 9.80665
     gyro = np.linalg.norm(a[:, 4:7], axis=1)
     speeds = np.linalg.norm(high[:, 1:4]-low[:, 1:4], axis=1)/dt
     for i in range(0, len(t), 80):

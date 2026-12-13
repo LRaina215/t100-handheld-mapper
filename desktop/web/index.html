@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>T100 地图工作台</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/workbench.css" />
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <main id="frame" class="desktop" data-layout="A">
+      <section id="view" hidden><canvas id="scene" aria-label="三维地图"></canvas></section>
+      <div id="desktop"></div>
+      <div id="modal" role="dialog" aria-modal="true" tabindex="-1" hidden></div>
+      <div id="loading" role="status" hidden>
+        <span class="spinner"></span>
+        <div>
+          <strong id="processText"></strong>
+          <p id="processDetail"></p>
+        </div>
+      </div>
+      <div id="drop" hidden>松开以导入地图</div>
+      <input id="chooseFile" type="file" accept=".zip,.pcd" hidden />
+    </main>
+    <script src="/icons.js"></script>
+    <script src="/projection.js"></script>
+    <script src="/segment.js"></script>
+    <script src="/model.js"></script>
+    <script src="/orbit.js"></script>
+    <script src="/surface.js"></script>
+    <script src="/objects.js"></script>
+    <script src="/editor.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>

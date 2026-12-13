@@ -2,11 +2,13 @@
 
 这台手持建图仪为轮式机器人采集场地地图。走一遍场地，树莓派 5 就能从同一次扫描生成三维定位点云和配套的 Nav2 二维栅格。用 Android 手机连上树莓派热点，即可边走边看地图，停扫后取回地图和原始录包。
 
-[从空白树莓派部署](docs/部署.md) · [SolidWorks 总装与拓竹 A1 打印文件](hardware/README.md) · [下载 Android APK](android/T100-Scan.apk?raw=true)
+[从空白树莓派部署](docs/部署.md) · [SolidWorks 总装与拓竹 A1 打印文件](hardware/README.md) · [下载 Android APK](android/T100-Scan.apk?raw=true) · [下载 Windows 工作台](https://github.com/LRaina215/t100-handheld-mapper/releases/tag/v1.0.0)
 
-| 手持仪装配模型 | OPPO 实扫回放中的点云、轨迹与小地图 |
+| 手持仪装配模型 | OPPO 的第三人称视角与二维小地图 |
 | :---: | :---: |
-| ![雷达、树莓派金属盒和手机支架在手持仪上的安装位置](hardware/lidar-mount/整机.webp) | ![三维点云中的白线是行走轨迹，右上角同步显示二维栅格](docs/二维小地图同屏.png) |
+| ![雷达、树莓派金属盒和手机支架在手持仪上的安装位置](hardware/lidar-mount/整机.webp) | ![右上角同步显示二维栅格和补扫提示](docs/手机第三人称.png) |
+
+本页两张界面截图来自 Yifan Zhang 等人发布的 [Office1](https://huggingface.co/datasets/xiaofan0100/Elevator-LIO-Dataset)（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）。取开头 9.8 秒的同层数据，在 Pi 上重新建图。[查看两组室内录包的实测结果](docs/室内录包测试.md)
 
 ## 系统架构与建图原理
 
@@ -37,6 +39,14 @@ flowchart TD
 1. **安装系统和建图程序。** 给 Pi 写入 Ubuntu Server 24.04 LTS 64 位镜像，保持联网，安装 ROS 2 Jazzy，再按固定提交编译雷达驱动与 FAST-LIO2。部署指南给出了从写卡开始的逐条命令和预期输出。[从空白系统开始](docs/部署.md)
 2. **接通雷达和手机。** 雷达连 Pi 的有线口，Pi 的无线口提供 `T100-Pi5-Test` 热点。手机先安装上方的 Android APK。启用 Pi 的采集和预览两个服务后，手机连上热点，在浏览器打开 `http://10.42.75.1:31882/status`。看到状态 JSON 后，打开「T100 实时建图」。[网络配置与服务安装](docs/部署.md#4-配置雷达网口与手机热点)
 3. **走一段并取回地图。** 点「开始实扫」后拿稳，等 3 秒静止倒数结束并出现「可以移动」再走。点「停止建图」后，Pi 恢复雷达的受限扫描状态并打包。默认开启自动下载，手机提示「录包已存到手机」后，在 `Download/T100/` 打开这次的 ZIP。Pi 也保留一份原件，位于 `~/t100-scans/<扫描编号>/scan.zip`。[操作与回放说明](pi/使用说明.md)
+
+## 在电脑上检查和编辑地图
+
+把手机里的完整扫描 ZIP 拖入 [T100 地图工作台](desktop/README.md)，即可对照三维点云和二维栅格。默认保留包内地图。需要改变通行高度时，从录包逐帧重算射线净空，或用点云高度投影快速查看。手绘圈选后，在侧视图确认目标和背景已经分开，再删点并导出新的地图 ZIP。
+
+![工作台从扫描包识别点云、轨迹和栅格，可在右侧调整净空范围](docs/地图工作台.png)
+
+手上只有外部 MID-360 激光与 IMU 录包时，也可以先[在 Pi 上登记录包](pi/README.md#从外部-livox-录包重建地图)，从手机启动 FAST-LIO2 建图，结束后再把结果交给工作台。
 
 ## 把地图交给机器人
 

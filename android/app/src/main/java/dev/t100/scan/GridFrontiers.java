@@ -7,10 +7,16 @@ import java.util.List;
 /** Ordered stretches of the actual free/unknown boundary, in PNG pixel coordinates. */
 final class GridFrontiers {
     static final byte WALL = 0, UNKNOWN = 1, FREE = 2;
-    static final int LIMIT = 5;
     private static final int HAS_INCOMING = 16;
 
     private GridFrontiers() {}
+
+    static String hint(int openings, int free, int occupied) {
+        // Ignore unknown cells: the Pi grows the live image as the scanner moves.
+        long known = (long)free + occupied;
+        if (openings == 0 && known >= 400 && 10L * free < known) return "地面观测少";
+        return "补扫 " + openings + " 处";
+    }
 
     static List<float[]> find(byte[] cells, int width, int height, double resolution) {
         int stride = width + 1;
@@ -53,7 +59,9 @@ final class GridFrontiers {
                         left = Math.min(left, px); right = Math.max(right, px);
                         top = Math.min(top, py); bottom = Math.max(bottom, py);
                     }
-                    if (Math.hypot(right-left, bottom-top) * resolution < 0.50) continue;
+                    double span = Math.hypot(right-left, bottom-top) * resolution;
+                    double gap = Math.hypot(current%stride-start%stride, current/stride-start/stride);
+                    if (span < .30 || gap * resolution < .25 || gap < .26 * (count-1)) continue;
                     float[] xy = new float[count * 2];
                     for (int i = 0; i < count; i++) {
                         xy[2*i] = trail[i] % stride;
@@ -71,27 +79,60 @@ final class GridFrontiers {
         graph[from + step[direction]] |= HAS_INCOMING;
     }
 
-    /** Fill the reusable output with the closest distinct boundaries within six metres. */
-    static void nearest(List<float[]> paths, float x, float y, double resolution, int[] selected, float[] distances) {
-        Arrays.fill(selected, -1);
-        Arrays.fill(distances, (float)(36.0 / (resolution * resolution)));
-        for (int i = 0; i < paths.size(); i++) {
-            float[] xy = paths.get(i);
-            float best = Float.POSITIVE_INFINITY;
-            for (int p = 0; p < xy.length; p += 2) {
-                float dx = xy[p] - x, dy = xy[p+1] - y;
-                best = Math.min(best, dx*dx + dy*dy);
+    static final class Opening {
+        final int index;
+        final double x, y, span, strength;
+        double quality;
+        int age = 1;
+        boolean active;
+
+        Opening(int index, float[] xy, double scale, double left, double top, double yaw) {
+            this.index = index;
+            double sx = 0, sy = 0, minX = xy[0], minY = xy[1], maxX = minX, maxY = minY;
+            int points = xy.length/2;
+            for (int i = 0; i < xy.length; i+=2) {
+                sx += xy[i]; sy += xy[i+1];
+                minX = Math.min(minX,xy[i]); maxX = Math.max(maxX,xy[i]);
+                minY = Math.min(minY,xy[i+1]); maxY = Math.max(maxY,xy[i+1]);
             }
-            for (int rank = 0; rank < selected.length; rank++) {
-                if (best >= distances[rank]) continue;
-                int remaining = selected.length - rank - 1;
-                System.arraycopy(selected, rank, selected, rank+1, remaining);
-                System.arraycopy(distances, rank, distances, rank+1, remaining);
-                selected[rank] = i;
-                distances[rank] = best;
-                break;
+            double c = Math.cos(yaw)*scale/points, s = Math.sin(yaw)*scale/points;
+            x = left + c*sx + s*sy;
+            y = top + s*sx - c*sy;
+            span = Math.hypot(maxX-minX,maxY-minY)*scale;
+            strength = Math.hypot(xy[0]-xy[xy.length-2],xy[1]-xy[xy.length-1])/(points-1);
+            quality = span*(.25+strength);
+        }
+
+        double distance(Opening other) { return Math.hypot(x-other.x,y-other.y); }
+    }
+
+    // Grid bounds grow while walking. Match by world coordinates, never by PNG pixels.
+    // Only fresh free/unknown edges can be suggested; an observed wall clears a hint immediately.
+    static List<Opening> stabilize(List<float[]> paths, double resolution, double left, double top,
+                                  double yaw, boolean live, List<Opening> previous) {
+        List<Opening> candidates = new ArrayList<>();
+        for (int i=0; i<paths.size(); i++) {
+            Opening p = new Opening(i,paths.get(i),resolution,left,top,yaw);
+            boolean keep = false;
+            for (Opening old : previous) {
+                if (p.distance(old) >= .45) continue;
+                p.age = Math.max(p.age, old.age+1);
+                keep |= old.active;
+            }
+            p.active = keep || ((!live || p.age >= 2) && p.span >= .50 && p.strength >= .40)
+                    || ((!live || p.age >= 3) && p.span >= .45 && p.strength >= .60);
+            if (keep) p.quality *= 1.35;
+            candidates.add(p);
+        }
+        candidates.sort((a,b) -> Double.compare(b.quality,a.quality));
+        for (int i=0; i<candidates.size(); i++) {
+            Opening p = candidates.get(i);
+            for (int j=0; p.active && j<i; j++) {
+                Opening q = candidates.get(j);
+                if (q.active && p.distance(q)<.85) p.active = false;
             }
         }
+        return candidates;
     }
 
     private static boolean isOpening(byte[] cells, int i, int width) {
@@ -107,6 +148,6 @@ final class GridFrontiers {
                 if (cell == FREE) free++;
             }
         }
-        return unknown >= 18 && free >= 12;
+        return unknown >= 17 && free >= 12;
     }
 }

@@ -6,7 +6,7 @@ import zlib
 
 import numpy as np
 
-from grid import FREE, OCCUPIED, UNKNOWN, Grid, png_bytes
+from grid import FREE, OCCUPIED, UNKNOWN, FloorEstimator, Grid, initial_floor, png_bytes
 from gravity_frame import PreviewGravity, apply_quaternion
 
 
@@ -36,6 +36,41 @@ def pixel(grid, x, y):
 
 
 class GridTest(unittest.TestCase):
+    def test_distant_floor_overrides_an_isolated_near_surface_without_filling_the_path(self):
+        # A level sensor sees a ledge nearby. Actual ground returns are 6–10 m
+        # ahead of the sensor and are only confirmed by later positions.
+        x, y = np.meshgrid(np.arange(.5, 3., .25), [.5, .8, 1.1])
+        ledge = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, -.5)])
+        x = np.arange(6., 10., .25)
+        distant = np.column_stack([x, np.zeros_like(x), np.full_like(x, -.8)])
+        self.assertAlmostEqual(initial_floor(np.zeros(3), np.vstack((ledge, distant))), -.5)
+        grid = Grid()
+        offline = FloorEstimator()
+        for i in range(101):
+            origin = np.array([i*.1, 0., 0.])
+            cloud = np.vstack((ledge, distant)) if i == 0 else np.empty((0, 3))
+            grid.add(origin, cloud)
+            if i % 5 == 0:
+                offline.observe(origin, cloud)
+        self.assertAlmostEqual(offline.estimate(), -.8)
+        self.assertAlmostEqual(grid.floor_z, offline.estimate())
+        # No floor or two-band clearance was measured at x=3 m.
+        grid.add([3., 0., 0.], [[3., 1., -.7]])
+        self.assertEqual(pixel(grid, 3., 0.), UNKNOWN)
+
+    def test_far_returns_require_distinct_patches_and_do_not_displace_clear_near_ground(self):
+        x, y = np.meshgrid(np.arange(.5, 3., .25), [.5, .8, 1.1])
+        ground = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, -.7)])
+        x = np.arange(6., 10., .25)
+        lower = np.column_stack([x, np.zeros_like(x), np.full_like(x, -1.)])
+        sparse, strong = FloorEstimator(), FloorEstimator()
+        for i in range(21):
+            origin = np.array([i*.5, 0., 0.])
+            sparse.observe(origin, np.repeat(lower[:1], 100, axis=0))
+            strong.observe(origin, np.vstack((ground, lower)) if i == 0 else ground+origin)
+        self.assertIsNone(sparse.estimate())
+        self.assertAlmostEqual(strong.estimate(), -.7)
+
     def test_live_png_embeds_geometry_for_the_exact_raster(self):
         raster = np.array([[OCCUPIED, UNKNOWN, FREE], [FREE, UNKNOWN, OCCUPIED]], np.uint8)
         geometry = dict(frame='live-z-up', grid_origin=[-2.5, .4, 0], shape_rows_cols=[2, 3], resolution_m=.05)
