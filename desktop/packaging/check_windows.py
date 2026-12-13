@@ -99,6 +99,8 @@ def wait(port, session):
 
 
 def check_scan(port, source, rebuild):
+    from ground import validated_model
+
     start = monotonic()
     session = "/api/" + request(port, "/api/import", source, source.name)["id"] + "/"
     try:
@@ -106,6 +108,9 @@ def check_scan(port, source, rebuild):
         points = request(port, session + "points")
         grid = request(port, session + "grid")
         assert meta["sourceName"] == source.name and meta["has_bag"] and meta["leveled"]
+        model = meta.get("ground_model")
+        if model is not None:
+            assert validated_model(model)["reference"][2] == meta["floor"]
         assert meta["frames"] > 0 and len(points) == 20 * meta["points"]
         assert len(grid) == meta["width"] * meta["height"] and set(grid) <= {
             0,
@@ -190,6 +195,7 @@ def check_scan(port, source, rebuild):
             assert result.read("map.pgm").endswith(grid)
             assert result.read("trajectory.csv") == request(port, session + "track")
             report = json.loads(result.read("processing.json"))
+            assert report.get("ground_model") == model
             assert report["point_cloud"]["removed"] == 3
             assert (report["lo"], report["hi"]) == (lo, hi)
             assert report["grid_method"] == method
@@ -200,6 +206,7 @@ def check_scan(port, source, rebuild):
     try:
         again = wait(port, second)
         assert again["points"] == n - 3 and not again["has_bag"]
+        assert again.get("ground_model") == model
         assert again["origin"] == meta["origin"] and again["res"] == meta["res"]
         assert request(port, second + "points") == expected
         assert request(port, second + "grid") == grid

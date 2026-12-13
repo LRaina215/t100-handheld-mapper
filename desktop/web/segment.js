@@ -244,7 +244,8 @@ function extendIslands(labels, pointNumbers, mask, w, h, track = [], extra = [],
 // while walls and furniture recur at fixed coordinates in the world. Estimate
 // a body-relative cluster only when several distinct positions support it.
 // A candidate always requires an explicit delete action in the editor.
-function operatorCandidates(points, trajectory, floor) {
+function operatorCandidates(points, trajectory, floor, heights) {
+  if (floor === null) return [];
   if (trajectory.length < 12 || trajectory.some((row) => row.length < 8)) return [];
   const poses = trajectory.map(([t, x, y, z, qx, qy, qz, qw]) => {
     const q2 = qx * qx + qy * qy + qz * qz + qw * qw;
@@ -285,7 +286,8 @@ function operatorCandidates(points, trajectory, floor) {
     nearby = [];
   for (let j = 0; j < points.length; j += 5) {
     const time = points[j + 4];
-    if (!Number.isFinite(time) || points[j + 2] / 200 - floor < 0.1) continue;
+    const above = heights ? heights[j / 5] / 1000 : points[j + 2] / 200 - floor;
+    if (!Number.isFinite(time) || above < 0.1) continue;
     const f = poseIndex(time),
       pose = poses[f],
       m = pose.m;

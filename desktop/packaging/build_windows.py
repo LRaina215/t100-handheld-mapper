@@ -110,6 +110,7 @@ def application():
         yield "desktop/web/" + name, (web / name).read_bytes()
     for name in (
         "pi/grid.py",
+        "pi/ground.py",
         "pi/gravity_frame.py",
         "pi/bag_to_pcd.py",
         "tools/octomap/scan_input.py",
@@ -140,6 +141,7 @@ def build(cache: Path, output: Path):
         with ZipFile(package) as result:
             names = set(result.namelist())
             required = {
+                "pi/ground.py",
                 "runtime/python.exe",
                 "runtime/python312._pth",
                 "runtime/LICENSE.txt",

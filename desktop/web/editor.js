@@ -1,9 +1,8 @@
 function openEditor(detect = true) {
-  const floorZ = survey.source.floor;
   let lowest = Infinity,
     highest = -Infinity;
-  for (let i = 2; i < pts.length; i += 5) {
-    const cm = Math.floor(pts[i] * 0.5 - floorZ * 100);
+  for (const mm of pointHeight) {
+    const cm = Math.floor(mm / 10);
     lowest = Math.min(lowest, cm);
     highest = Math.max(highest, cm + 1);
   }
@@ -216,10 +215,10 @@ function openEditor(detect = true) {
       hiX = Math.max(hiX, pts[i * 5]);
       loY = Math.min(loY, pts[i * 5 + 1]);
       hiY = Math.max(hiY, pts[i * 5 + 1]);
-      minZ = Math.min(minZ, pts[i * 5 + 2]);
+      minZ = Math.min(minZ, pointHeight[i] / 5);
     }
     const spanM = Math.max(hiX - loX, hiY - loY) * 0.005;
-    const nearFloor = minZ - survey.source.floor * 200 < Math.max(3 * layers.pitch, 12);
+    const nearFloor = minZ < Math.max(3 * layers.pitch, 12);
     const wide = first.length > 0 && nearFloor && (spanM > 1.5 || first.length > pr.outPoints * 0.25);
     layers.pick = wide ? 'wait' : 0;
     layers.yaw = v.plane().yaw;
@@ -326,7 +325,7 @@ function openEditor(detect = true) {
           across = c * pts[k] + s * pts[k + 1],
           along = c * pts[k + 1] - s * pts[k];
         const u = along * 0.005,
-          v = plan ? across * 0.005 : pts[k + 2] * 0.005 - floorZ;
+          v = plan ? across * 0.005 : pointHeight[a.ids[j]] / 1000;
         points[j * 2] = u;
         points[j * 2 + 1] = v;
         x1 = Math.min(x1, u);
@@ -500,7 +499,7 @@ function openEditor(detect = true) {
       const j = xyzIndex[i];
       cols.add(j);
       if (pr.mask[j] || pr.pointHidden[i]) e.hiddenCount++;
-      const h = pts[5 * i + 2] / 2 - floorZ * 100;
+      const h = pointHeight[i] / 10;
       if (h < e.lo || h >= e.hi) e.expanded++;
       lo = Math.min(lo, Math.floor(h));
       hi = Math.max(hi, Math.floor(h) + 1);
@@ -542,7 +541,7 @@ function openEditor(detect = true) {
       }
     for (let i = 0; i < N; i++)
       if (chosen[i]) {
-        const h = pts[i * 5 + 2] / 2 - floorZ * 100;
+        const h = pointHeight[i] / 10;
         if (h < e.lo || h >= e.hi) e.expanded++;
       }
     e.selected = chosen;
@@ -683,7 +682,7 @@ function openEditor(detect = true) {
     for (const j of cells) area[j] = 1;
     for (let i = 0; i < N; i++) {
       const j = xyzIndex[i],
-        h = pts[5 * i + 2] / 2 - floorZ * 100;
+        h = pointHeight[i] / 10;
       if (area[j] && h >= e.lo && h < e.hi && keep(i) && !pr.pointHidden[i] && !pr.mask[j]) hits.push(i);
     }
     selectManual({ ring, cells, hits: Uint32Array.from(hits) });
@@ -1184,7 +1183,7 @@ function openEditor(detect = true) {
     travel(pr, false);
     finish('已重做');
   };
-  if (!survey.source.leveled) {
+  if (!survey.source.leveled || survey.source.floor === null) {
     e.lo = lowest;
     e.hi = highest;
     $('clipLo').value = e.lo;

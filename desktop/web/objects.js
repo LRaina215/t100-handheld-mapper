@@ -191,7 +191,11 @@ function splitStroke(pts, ids, front, accept, focus) {
     )
       break;
     const horizontal = Math.abs(p[2]) > 0.94;
-    const base = horizontal && Math.abs(-p[3] / p[2] - survey.source.floor * 200) < Math.max(38, band * 2);
+    // Test support at the actual stroke, not the fitted plane's intercept
+    // at the map origin, which may be tens of metres away on a ramp.
+    const onPlane = horizontal && A.filter((i) => Math.abs(D(p, i)) < cut);
+    const base = survey.source.floor !== null && onPlane &&
+      quant(onPlane.map((i) => Math.abs(pointHeight[i])), 0.5) < Math.max(190, band * 10);
     // A well separated layer below a local floor is never a foreground object.
     // Extend a noisy, dominant support layer only to an observed depth gap.
     // At contact (no gap), keep the original local noise estimate.

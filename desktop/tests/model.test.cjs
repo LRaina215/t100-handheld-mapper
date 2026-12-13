@@ -14,9 +14,9 @@ function createModel() {
   const renderCells=(data,canvas)=>canvas.pixels=data;
   ${code}
   return {
-    load(points,poses,frame,floor,w,h,base) {
+    load(points,poses,frame,floor,w,h,base,ground_model) {
       pts=points;track=poses;N=points.length/5;W=w;H=h;L=W*H;
-      survey={source:{floor,res:frame[2],gridTransform:frame}};
+      survey={source:{floor,res:frame[2],gridTransform:frame,ground_model}};
       state={gridAlgo:0,lo:4,cm:25};
       resetModel(base);
       return getProject();
@@ -230,4 +230,34 @@ test('a moving operator needs spatial and temporal evidence; static apparatus is
     0.3,
   ]);
   assert.ok(!m.operatorCandidates(repeated, poses, 0).includes(0));
+});
+
+test('sloped ground, negative XY tiles and step protection survive crop and explicit grid edits', () => {
+  const m = createModel(), frame = [-.25, -.25, .05];
+  const model = {plane: [.08, 0, -.76], cell_m: .25, tiles: [[-1, -1, 140]]};
+  const points = [[0, 0], [2, 0], [2, 5], [4, 0], [4, 6], [5, 0], [7, 25]];
+  const cloud = Float64Array.from(points.flatMap(([col, cm]) => {
+    const x = frame[0] + (col + .5) * frame[2];
+    const z = .08 * x - .76 + (x < 0 ? .14 : 0) + cm / 100;
+    return [x * 200, -.225 * 200, z * 200, 0, 0];
+  }));
+  m.load(cloud, [], frame, -.76, 8, 1, new Uint8Array(8), model);
+  assert.deepEqual([...m.details().pointHeight], [0, 0, 50, 0, 60, 0, 250]);
+  m.configure(2, 4, 25);
+  const grid = m.getProject();
+  assert.deepEqual([...grid.data], [254, 205, 0, 205, 0, 254, 205, 205]);
+  m.record(grid, {kind: -3, indices: [2, 4]});
+  assert.equal(grid.data[2], 254);
+  assert.equal(grid.data[4], 0);
+  m.record(grid, {kind: 254, ids: [4]});
+  assert.equal(grid.data[4], 254);
+  m.travel(grid, true);
+  assert.equal(grid.data[4], 0);
+});
+
+test('without reliable ground, projection cannot turn the display origin into a floor', () => {
+  const m = createModel();
+  m.load([5,5,0,0,0, 15,5,25,0,0], [], [0,0,.05], null, 2, 1, Uint8Array.of(254,0));
+  m.configure(2, 4, 25);
+  assert.deepEqual([...m.getProject().data], [205,205]);
 });

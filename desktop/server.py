@@ -272,6 +272,8 @@ class Handler(BaseHTTPRequestHandler):
                     cloud.cloud_view(pcd).tobytes(), 200, "application/octet-stream"
                 )
             if not post and action == "grid":
+                if params.get("original") == "1" and scan.meta.get("legacy_grid"):
+                    return self.reply((work / "original.bin").read_bytes(), 200, "application/octet-stream")
                 return self.reply(
                     cloud.grid_bytes(work / "map.pgm", scan.meta),
                     200,

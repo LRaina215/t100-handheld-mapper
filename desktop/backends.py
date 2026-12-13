@@ -28,7 +28,7 @@ for directory in (ROOT / 'tools/loop', ROOT / 'tools/offline'):
         sys.path.insert(0, str(directory))
 import refine
 from bag_to_pcd import voxel_unique, write_pcd
-from grid import FloorEstimator
+from ground import GroundEstimator, from_cloud
 from scan_input import CLOUD, ODOM, LIDAR_IN_BODY, map_frame, sensor_origin
 
 
@@ -221,7 +221,7 @@ def _registered_writer(bag, level):
 
 
 def _build(folder, frames, meta, level, voxel, report, progress):
-    estimator = FloorEstimator()
+    estimator = GroundEstimator()
     poses, chunks = [], []
     pending = 0
     with Writer(folder / 'bag', version=9) as bag:
@@ -254,13 +254,17 @@ def _build(folder, frames, meta, level, voxel, report, progress):
                header='t,x,y,z,qx,qy,qz,qw', comments='')
     # A loop can change the height of a large part of the original trajectory.
     # Re-evaluate floor height before casting rays from the corrected origins.
-    floor = estimator.estimate()
-    current = dict(meta, floor=meta['floor'] if floor is None else floor, frames=len(poses))
+    model = estimator.estimate_model()
+    if model is None:
+        model = from_cloud(points[:, :3], np.asarray(poses))
+    if model is None:
+        raise ValueError('新轨迹缺少可靠地面观测，保留原图')
+    current = dict(meta, floor=model['reference'][2], ground_model=model, frames=len(poses))
     progress('从新轨迹和逐帧点云重建二维地图')
     pixels, origin, _ = scanio._ray(folder, current, meta['lo'], meta['hi'], progress)
     scanio._write_raster(folder, pixels, origin, meta['res'])
     report.update(id=meta['id'], alignment=meta['alignment'], frames=len(poses),
-                  floor=current['floor'], lo=meta['lo'], hi=meta['hi'],
+                  floor=current['floor'], ground_model=model, lo=meta['lo'], hi=meta['hi'],
                   voxel_m=voxel, grid_method='ray', leveled=True)
     scan = dict(id=meta['id'], source=meta.get('acquisition', ''),
                 replay_title=meta.get('recording', ''), note=meta.get('note', ''),

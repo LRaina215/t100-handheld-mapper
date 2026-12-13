@@ -1,7 +1,6 @@
 // Orthographic point viewer. Every rendered fragment has an owner; occluded
 // returns remain in the projection cache for explicit through-selection.
 function createOrbit(canvas) {
-  const floorZ = survey.source.floor;
   const ctx = canvas.getContext('2d', { alpha: false });
   const xy = new Int32Array(N),
     palette = new Uint32Array(1024 * 32);
@@ -182,8 +181,8 @@ function createOrbit(canvas) {
     }
     const original = !!options.original,
       overlay = !original && !!options.overlay;
-    const lo = (options.lo ?? -Infinity) * 2 + floorZ * 200,
-      hi = (options.hi ?? Infinity) * 2 + floorZ * 200;
+    const lo = (options.lo ?? -Infinity) * 10,
+      hi = (options.hi ?? Infinity) * 10;
     const key = [
       options.onlySelection,
       options.locked,
@@ -243,7 +242,7 @@ function createOrbit(canvas) {
     for (let i = 0, j = 0; i < N; i++, j += 5) {
       if (options.onlySelection && !selected?.[i] && !options.locked?.[i]) continue;
       const zz = pts[j + 2];
-      if ((zz < lo || zz >= hi) && !selected?.[i]) continue;
+      if ((pointHeight[i] < lo || pointHeight[i] >= hi) && !selected?.[i]) continue;
       const col = xyzIndex[i],
         tag = tags[i];
       if (
@@ -275,7 +274,7 @@ function createOrbit(canvas) {
       const c =
         tint ||
         palette[
-          Math.max(0, Math.min(1023, Math.round(zz - floorZ * 200) + 190)) * 32 +
+          Math.max(0, Math.min(1023, Math.round(pointHeight[i] / 5) + 190)) * 32 +
             Math.max(0, Math.min(31, (20 + dep * 0.005 * 1.35) | 0))
         ];
       const n = tint ? Math.max(size, Math.round(px * 2.5)) : size;

@@ -15,6 +15,7 @@ if not Path(__file__).with_name('scan_input.py').exists():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/octomap'))
 from scan_input import CLOUD, ODOM, cloud_xyz, map_frame, sensor_origin, stamp_ns
 from gravity_frame import apply_quaternion
+from ground import GroundEstimator, height_at, protect_steps, relative_frame, validated_model
 
 FREE, UNKNOWN, OCCUPIED = 254, 205, 0
 RANGE_M = 12.
@@ -81,36 +82,31 @@ def consensus_floor(candidates):
     return None
 
 
-class FloorEstimator:
-    """Use distant returns under the traversed path when nearby ground is scarce."""
-    def __init__(self):
-        self.samples = []
-        self.frames = 0
-        # Keep a bounded window for the live preview (three minutes at 2 Hz).
-        self.window = deque(maxlen=360)
-
-    def observe(self, origin, xyz):
-        self.frames += 1
-        candidate = initial_floor(origin, xyz)
-        if candidate is not None:
-            self.samples.append(candidate)
-        # A nearly level scanner may only see the floor beyond the 4.5 m
-        # near-field search. Its later trajectory can confirm those returns.
-        z = xyz[:, 2] - origin[2]
-        below = xyz[(z < -.35) & (z > -2.3)]
-        d2 = np.square(below[:, :2] - origin[:2]).sum(axis=1)
-        far = below[(d2 >= 4.5**2) & (d2 <= RANGE_M**2)]
-        self.window.append((origin[:2].copy(), far.astype(np.float32)))
-
+class FloorEstimator(GroundEstimator):
+    """Support a sparse provisional preview while accumulating plane evidence."""
     def estimate(self):
-        near = consensus_floor(self.samples)
-        if near is not None and np.count_nonzero(np.abs(np.asarray(self.samples)-near) <= .09) >= self.frames*.2:
+        model = self.estimate_model()
+        return model['reference'][2] if model else self.provisional()
+
+    def provisional(self):
+        # A short scan can contain too few non-collinear patches to fit a
+        # plane. Never use this provisional scalar in a packaged map.
+        window, candidates = [], []
+        for origin, points in self.samples:
+            z = initial_floor(origin, points)
+            if z is not None:
+                candidates.append(z)
+            d2 = np.sum((points[:, :2]-origin[:2])**2, axis=1)
+            far = points[(d2 >= 4.5**2) & (d2 <= RANGE_M**2) & (points[:, 2] < origin[2]-.35)]
+            window.append((origin[:2], far))
+        near = consensus_floor(candidates)
+        if near is not None and len(candidates) >= len(window)*.2:
             return near
-        if len(self.window) < 3:
+        if len(window) < 3:
             return near
         # Mask a 0.5 m corridor on a 10 cm lattice. This only selects observed
         # heights to estimate the reference; the path never writes free cells.
-        path, clouds = zip(*self.window)
+        path, clouds = zip(*window)
         x, y = np.rint(np.asarray(path)*10).astype(np.int64).T
         dx, dy = np.mgrid[-5:6, -5:6]
         disc = dx*dx + dy*dy <= 25
@@ -135,7 +131,10 @@ class FloorEstimator:
 
 class Grid:
     """Accumulate observed returns and ray heights in two 64-bit words per XY cell."""
-    def __init__(self, resolution=.05, height=.25, floor_z=None, low=MIN_OBSTACLE_M):
+    def __init__(self, resolution=.05, height=.25, floor_z=None, low=MIN_OBSTACLE_M, ground_model=None):
+        self.ground_model = validated_model(ground_model) if ground_model is not None else None
+        if self.ground_model is not None:
+            floor_z = self.ground_model["reference"][2]
         if not (.02 <= resolution <= .25 and .20 <= height <= 3. and
                 (floor_z is None or math.isfinite(floor_z))):
             raise ValueError('支持 0.02–0.25 m 栅格、0.20–3.00 m 净高和有限的地面高度')
@@ -145,7 +144,7 @@ class Grid:
         self.resolution = float(resolution)
         self.height = float(height)
         self.floor_z = floor_z
-        self.floor_source = 'manual' if floor_z is not None else 'auto'
+        self.floor_source = 'recording' if ground_model else ('manual' if floor_z is not None else 'auto')
         self.bands = max(3, round(height / max(.025, (height + 2 * GROUND_SPAN + .25)/60)))
         self.dz = height / self.bands
         self.patch = max(2, round(.40 / resolution))
@@ -163,6 +162,9 @@ class Grid:
         self.frames = self.input_frames = 0
         self.initial_frames = deque(maxlen=50)
         self.estimator = FloorEstimator()
+        # Keep the frame of previously recorded rays fixed, even if the live
+        # surface fit changes. Re-slice the bit fields at the updated heights.
+        self._storage_model = self.ground_model
 
     def extend(self, origin):
         # Pad in blocks so long scans do not copy the map on every step.
@@ -214,16 +216,23 @@ class Grid:
         self.input_frames += 1
         if self.floor_source == 'auto' and (self.input_frames-1) % 5 == 0:
             self.estimator.observe(origin, xyz)
-            revised = self.estimator.estimate()
-            if self.floor_z is None:
-                self.floor_z = revised
-            elif revised is not None and revised < self.floor_z - GROUND_SPAN/2:
-                # An initially held scanner can see a tabletop before the real floor.
-                # Rebase the live preview; the packaged grid replays every original frame.
-                self.floor_z = revised
-                self.hits = self.clear = self.hit_min = self.hit_max = None
-                self.floor_sum = self.floor_count = None
-                self.frames = 0
+            # Only refit occasionally during live preview. A final pass uses
+            # the complete recording and a single consistent surface.
+            n = self.estimator.frames
+            if n <= 3 or n % (5 if n <= 30 else 15) == 0:
+                model = self.estimator.estimate_model()
+                revised = model['reference'][2] if model else (
+                    self.estimator.provisional() if self.ground_model is None else None)
+                if revised is not None:
+                    # Rebase only if a provisional surface is outside the
+                    # representable band (e.g. a tabletop instead of ground).
+                    if self.floor_z is None or abs(revised-self.floor_z) >= GROUND_SPAN-1e-6:
+                        self.floor_z = revised
+                        self._storage_model = model
+                        self.hits = self.clear = self.hit_min = self.hit_max = None
+                        self.floor_sum = self.floor_count = None
+                        self.frames = 0
+                    self.ground_model = model
         if self.floor_z is None or self.initial_frames:
             self.initial_frames.append((origin.copy(), xyz.astype(np.float32, copy=True)))
             if self.floor_z is None:
@@ -235,6 +244,12 @@ class Grid:
             self._insert(origin, xyz)
 
     def _insert(self, origin, xyz):
+        if self._storage_model is not None:
+            # Keep our bit field centred at the reference height. The sensor
+            # and endpoints must be expressed in the same coordinate system.
+            origin, xyz = relative_frame(self._storage_model, origin, xyz)
+            origin[2] += self.floor_z
+            xyz[:, 2] += self.floor_z
         self.z0 = self.floor_z - math.ceil((GROUND_SPAN+.1) / self.dz) * self.dz
         self.ground_bins = math.ceil((self.floor_z + GROUND_SPAN - self.z0)/self.dz)+1
         self.extend(origin)
@@ -308,7 +323,13 @@ class Grid:
         floor = levels[np.argmax(support, axis=0)]
         # A patch substantially above its neighbours is an obstacle/step until a
         # gradual connection to it can be observed. Anchor to the measured floor.
-        stable = observed & (np.abs(self.z0+floor*self.dz-self.floor_z) <= GROUND_TOL)
+        expected = 0.
+        if self.ground_model is not None and self.ground_model is not self._storage_model:
+            x = (self.x0 + (np.arange(cols//p)+.5)*p) * self.resolution
+            y = (self.y0 + (np.arange(rows//p)+.5)*p)[:, None] * self.resolution
+            datum = height_at(self._storage_model, x, y) if self._storage_model else self.floor_z
+            expected = height_at(self.ground_model, x, y) - datum
+        stable = observed & (np.abs(self.z0+floor*self.dz-self.floor_z-expected) <= GROUND_TOL)
         for _ in range(int(GROUND_SPAN/self.dz)+2):
             grow = stable.copy()
             for dy, dx in ((0,1),(1,0)):
@@ -323,7 +344,13 @@ class Grid:
             stable = grow
         py, px = np.indices(floor.shape)
         mean_mm = self.floor_sum[floor,py,px] / np.maximum(1,self.floor_count[floor,py,px])
-        local_mm = np.where(stable, np.rint(mean_mm), 0.).astype(np.int32)
+        if self.ground_model is not None:
+            # A flat object can occupy a whole 40 cm patch. A single patch
+            # cannot promote a return in the obstacle band to a new floor.
+            # A genuine higher landing is already part of the fitted model.
+            tolerance = min(35, max(1, round(self.low*1000)))
+            stable &= np.abs(np.rint(mean_mm - expected*1000)) < tolerance
+        local_mm = np.where(stable, np.rint(mean_mm), np.rint(expected*1000)).astype(np.int32)
         local_mm = local_mm.repeat(p, 0).repeat(p, 1)
         min_hit = local_mm + round(self.low*1000)
         max_hit = local_mm + round(self.height*1000)
@@ -358,8 +385,9 @@ class Grid:
             raise ValueError('该高度带暂无足够观测以生成二维图')
         x0, x1 = seen_x.min(), seen_x.max()+1
         y0, y1 = seen_y.min(), seen_y.max()+1
-        return np.flipud(grid[y0:y1, x0:x1]), [(self.x0+int(x0))*self.resolution,
-                                                 (self.y0+int(y0))*self.resolution, 0.]
+        origin = [(self.x0+int(x0))*self.resolution, (self.y0+int(y0))*self.resolution, 0.]
+        pixels = np.flipud(grid[y0:y1, x0:x1])
+        return protect_steps(pixels, origin, self.resolution, self.ground_model), origin
 
     def write(self, folder, transform, scan_id):
         grid, origin = self.raster()
@@ -376,6 +404,8 @@ class Grid:
                       input_frames=self.input_frames, mapped_frames=self.frames, grid_origin=origin,
                       shape_rows_cols=[rows, cols], cells={name: int(np.count_nonzero(grid == value))
                       for name, value in [('occupied', OCCUPIED), ('free', FREE), ('unknown', UNKNOWN)]})
+        if self.ground_model is not None:
+            report['ground_model'] = self.ground_model
         atomic_file(folder/'grid.json', (json.dumps(report, indent=2)+'\n').encode())
         atomic_file(folder/'live-grid.png', png_bytes(grid))
         return report
@@ -522,14 +552,13 @@ def main():
             return native_frames(folder/'bag', transform, stride)
     started = time.monotonic()
     if args.floor_z is None:
-        estimator = FloorEstimator()
+        estimator = GroundEstimator()
         for origin, xyz in read_frames(5):
             estimator.observe(origin, xyz)
-        floor_z = estimator.estimate()
-        if floor_z is None:
+        model = estimator.estimate_model()
+        if model is None:
             raise ValueError('录包未观察到足够的地面，可从调平 PCD 量取并指定 floor-z')
-        grid = Grid(args.resolution, args.height, floor_z)
-        grid.floor_source = 'recording'
+        grid = Grid(args.resolution, args.height, ground_model=model)
     for origin, xyz in read_frames():
         grid.add(origin, xyz)
     report = grid.write(folder, transform, folder.name)

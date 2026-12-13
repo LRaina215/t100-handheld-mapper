@@ -1,6 +1,6 @@
 // Point and column IDs are stable across height/algorithm changes. Grid edits
 // and visibility are scoped to a single projection; deletions apply to all.
-let tags, xyzIndex, pointNumbers, pointHeight;
+let tags, xyzIndex, pointNumbers, pointHeight, stepEdges;
 let historyLog = [],
   redoLog = [],
   epoch = 0;
@@ -21,7 +21,7 @@ function hasGrid() {
   return state.gridAlgo === 2 || bases.has(slot());
 }
 function labelData() {
-  reviewData.people = operatorCandidates(pts, track, survey.source.floor);
+  reviewData.people = operatorCandidates(pts, track, survey.source.floor, pointHeight);
   tags = new Uint8Array(N);
   for (const i of reviewData.people) tags[i] = 1;
 }
@@ -50,7 +50,7 @@ function resetModel(base) {
   }
   pointNumbers = new Uint32Array(L + extra.length);
   for (const j of xyzIndex) pointNumbers[j]++;
-  pointHeight = floorModel(pts, xyzIndex, W, H, res, survey.source.floor);
+  ({relative: pointHeight, edges: stepEdges} = floorModel(pts, survey.source.floor, survey.source.ground_model));
   labelData();
   if (base) putGrid(base);
 }

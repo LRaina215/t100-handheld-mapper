@@ -244,6 +244,7 @@ def export(work, meta, cloud, body, lo, hi, method, backend):
             "width",
             "height",
             "floor",
+            "ground_model",
             "leveled",
             "frame",
             "alignment",
@@ -260,7 +261,7 @@ def export(work, meta, cloud, body, lo, hi, method, backend):
     # Reopening an exported ZIP makes it the new session's original input.
     # Preserve how that map was created unless the user chose a new method.
     info.update(
-        version="1.0.1",
+        version="1.0.2",
         grid_method=meta["sourceGridMethod"] if method == "original" else method,
         backend=meta["sourceBackend"] if backend == "original" else backend,
         lo=lo,

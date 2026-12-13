@@ -221,7 +221,7 @@ def grid_settings(source):
 
 
 def rebuild(folder, source, scan, level, index, stamps, positions, rotation, shifts, height):
-    from grid import Grid, consensus_floor, initial_floor
+    from grid import Grid, GroundEstimator
 
     settings = grid_settings(source)
     resolution = settings.get('resolution_m', .05)
@@ -234,18 +234,21 @@ def rebuild(folder, source, scan, level, index, stamps, positions, rotation, shi
             points = delta_rot[i].apply(data[:, :3] - positions[i]) + updated[i]
             yield i, sensor_origin(updated[i], body[i]), points, data[:, 3]
 
-    floor = settings.get('floor_z_m')
-    if floor is None:
-        samples = [initial_floor(origin, points) for _, origin, points, _ in
-                   corrected(range(0, len(stamps), 5))]
-        floor = consensus_floor([sample for sample in samples if sample is not None])
-        if floor is None:
+    # Pose corrections move both surfaces and the sensor origins. Do not
+    # reuse the automatic model expressed in the uncorrected coordinate frame.
+    options = {'resolution': resolution, 'low': settings.get('minimum_obstacle_m', .04)}
+    if settings.get('floor_source') == 'manual':
+        options['floor_z'] = settings['floor_z_m']
+    else:
+        estimator = GroundEstimator()
+        for _, origin, points, _ in corrected(range(0, len(stamps), 5)):
+            estimator.observe(origin, points)
+        options['ground_model'] = estimator.estimate_model()
+        if options['ground_model'] is None:
             raise ValueError('全段录包缺少足够的地面观测')
-    options = {'resolution': resolution, 'floor_z': floor}
     if height is not None or settings.get('height_m') is not None:
         options['height'] = height if height is not None else settings['height_m']
     grid = Grid(**options)
-    grid.floor_source = 'source_grid' if settings.get('floor_z_m') is not None else 'recording'
     seconds = (stamps - stamps[0]) * 1e-9
     voxel = scan['map_preview']['voxel_m']
     chunks, pending = [], 0

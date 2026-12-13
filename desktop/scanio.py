@@ -17,7 +17,8 @@ else:
     import cloud
     import scan_bag
 from gravity_frame import product
-from grid import Grid, FloorEstimator, FREE, OCCUPIED, UNKNOWN
+from grid import Grid, FREE, OCCUPIED, UNKNOWN
+from ground import GroundEstimator, from_cloud, height_at, protect_steps, validated_model
 from scan_input import map_frame
 
 
@@ -222,7 +223,7 @@ def _write_raster(work, pixels, origin, res):
     (work / "map.yaml").write_text(cfg, encoding="utf-8")
 
 
-def _project(xyz, floor, res, lo, hi):
+def _project(xyz, floor, res, lo, hi, model=None):
     xy = np.floor(xyz[:, :2].astype(np.float64) / res)
     spans = np.ptp(xy, axis=0) + 3
     if np.prod(spans) > MAX_CELLS:
@@ -230,21 +231,28 @@ def _project(xyz, floor, res, lo, hi):
     start = xy.min(axis=0) - 1
     x, y = (xy - start).astype(int).T
     w, h = map(int, spans)
-    heights = xyz[:, 2].astype(np.float64) - floor
     grid = np.full((h, w), UNKNOWN, np.uint8)
+    if floor is None:
+        return grid, (start * res).tolist()
+    if model is not None:
+        floor = height_at(model, xyz[:, 0].astype(float), xyz[:, 1].astype(float))
+    # Match the editor's nearest-millimetre classification, including both
+    # boundaries and float32 rounding of points recorded exactly on them.
+    mm = np.floor((xyz[:, 2].astype(float) - floor) * 1000 + .5)
     for mask, value in (
-        (np.abs(heights) <= 0.035, FREE),
-        ((heights >= lo / 100.0) & (heights < hi / 100.0), OCCUPIED),
+        ((mm >= -35) & (mm < 35), FREE),
+        ((mm >= lo * 10) & (mm < hi * 10), OCCUPIED),
     ):
         grid[h - 1 - y[mask], x[mask]] = value
-    return grid, (start * res).tolist()
+    origin = (start * res).tolist()
+    return protect_steps(grid, origin, res, model), origin
 
 
 def _floor(work, transform, expected):
-    estimator = FloorEstimator()
+    estimator = GroundEstimator()
     for _, origin, cloud in scan_bag.registered(work, transform, expected, stride=5):
         estimator.observe(origin, cloud[:, :3])
-    return estimator.estimate()
+    return estimator.estimate_model()
 
 
 def frames(work):
@@ -259,7 +267,8 @@ def frames(work):
 
 
 def _ray(work, meta, lo, hi, progress):
-    grid = Grid(meta["res"], hi / 100.0, meta["floor"], low=lo / 100.0)
+    grid = Grid(meta["res"], hi / 100.0, meta["floor"], low=lo / 100.0,
+                ground_model=meta.get("ground_model"))
     expected = meta["frames"]
     transform = map_frame({"frame": meta["alignment"]})
     for _, origin, cloud in scan_bag.registered(work, transform, expected):
@@ -297,6 +306,8 @@ def rebuild(work, lo, hi, progress=print, method="ray"):
     meta = _json(work / REPORT)
     if not meta.get("can_rebuild"):
         raise ValueError("当前项目没有可用于重建的原始录包")
+    if meta["floor"] is None:
+        raise ValueError("无法可靠识别地面，保留原图。请补扫地面或用指定地面高度的扫描包。")
     if not (
         isinstance(lo, int) and isinstance(hi, int) and 0 <= lo < hi and 20 <= hi <= 300
     ):
@@ -381,18 +392,27 @@ def _load(source, work, progress):
     transform = map_frame({"frame": frame}) if bag else None
     leveled = bool(leveled or frame.get("z_axis") == "up" or exported.get("leveled"))
     floor = desc.get("floor_z_m", exported.get("floor"))
-    if floor is None and bag:
-        progress("从原始激光帧测量地面高度")
-        floor = _floor(work, transform, expected)
-    if floor is None:
-        # For an isolated PCD there is no IMU. Estimate its lowest well-supported layer.
-        bins = np.floor(xyz[:, 2].astype(np.float64) / 0.04)
-        levels, counts = np.unique(bins, return_counts=True)
-        level = levels[np.flatnonzero(counts >= 0.35 * counts.max())[0]]
-        floor = np.median(xyz[bins == level, 2])
-    floor = float(floor)
-    if not np.isfinite(floor):
-        raise ValueError("地图地面高度无效")
+    model = desc.get("ground_model", exported.get("ground_model"))
+    # Refit pre-model Pi archives, even when the old slice appeared mostly
+    # free. A slice through the ceiling can look perfectly traversable.
+    legacy = bag and not exported and desc.get("floor_source") in ("recording", "auto") and model is None
+    if model is not None:
+        model = validated_model(model)
+    elif legacy or (floor is None and "floor" not in exported):
+        if bag:
+            progress("从配准帧与同步雷达位置估计地面")
+            model = _floor(work, transform, expected)
+        if model is None and (not bag or trajectory is not None):
+            progress("从点云复核地面")
+            model = from_cloud(xyz, trajectory)
+        # An unsupported automatic height must never pass for a manual input.
+        floor = None
+    if model is not None:
+        floor = model["reference"][2]
+    if floor is not None:
+        floor = float(floor)
+        if not np.isfinite(floor):
+            raise ValueError("地图地面高度无效")
     lo = int(exported.get("lo", round(desc.get("minimum_obstacle_m", 0.04) * 100)))
     hi = int(exported.get("hi", round(desc.get("height_m", 0.25) * 100)))
     duration = float(
@@ -423,25 +443,37 @@ def _load(source, work, progress):
         frames=expected,
         duration=duration,
     )
+    if model is not None:
+        meta["ground_model"] = model
     if supplied:
         pixels, origin, res = _raster(work)
         meta.update(res=res, grid_method="original")
-        # Older automatic estimates could lock onto a ledge when the sensor
-        # only saw ground at a distance. Retain the supplied map unchanged.
-        if bag and desc.get("floor_source") == "recording" and desc.get("floor_z_m") is not None:
-            known = np.count_nonzero(pixels != UNKNOWN)
-            if known > 400 and np.count_nonzero(pixels == FREE) * 10 < known:
-                progress("原图空闲区域稀少，复核重建所用的地面高度")
-                revised = _floor(work, transform, expected)
-                if revised is not None:
-                    meta["floor"] = revised
-    elif bag:
+        if legacy and model is not None:
+            # The packaged raster remains selectable, with its exact original
+            # pixels. Use a new ray grid by default, preserving the same XY frame.
+            progress("按新地面重建旧版录包，保留包内栅格")
+            rebuilt, offset, count = _ray(work, meta, lo, hi, progress)
+            # Take the union once on import. The previous bad height may have
+            # clipped an entire corridor out of the original PGM's bounds.
+            dx, dy = np.rint((np.asarray(offset) - origin) / res).astype(int)
+            h, w = pixels.shape
+            w = int(max(w, dx + rebuilt.shape[1]) - min(dx, 0))
+            h = int(max(h, dy + rebuilt.shape[0]) - min(dy, 0))
+            if h * w > MAX_CELLS:
+                raise ValueError("新旧栅格合并范围过大，请检查包内地图原点")
+            shared = [origin[0] + min(dx, 0) * res, origin[1] + min(dy, 0) * res]
+            meta.update(width=w, height=h, origin=shared, frames=count,
+                        grid_method="ray", legacy_grid=True)
+            (work / "original.bin").write_bytes(_place(pixels, origin, meta).tobytes())
+            origin = shared
+            pixels = _place(rebuilt, offset, meta)
+    elif bag and floor is not None:
         progress("逐帧读取配准点云与里程计，计算射线净空")
         pixels, origin, count = _ray(work, meta, lo, hi, progress)
         meta.update(frames=count, grid_method="ray")
     else:
         progress("从点云投影二维地图")
-        pixels, origin = _project(xyz, floor, meta["res"], lo, hi)
+        pixels, origin = _project(xyz, floor, meta["res"], lo, hi, model)
         meta["grid_method"] = "projection"
     h, w = pixels.shape
     meta.update(width=w, height=h, origin=origin)

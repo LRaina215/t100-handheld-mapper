@@ -122,6 +122,7 @@ function setupPoints(data) {
 function putGridForSource() {
   const m = survey.source;
   bases.set([methods.indexOf(m.grid_method), m.lo, m.hi].join('/'), baseGrid);
+  if (m.legacy_grid) bases.set([0, m.lo, m.hi].join('/'), originalScan.legacy);
 }
 const closeScan = (id) => request(id + '/close', '').catch(() => {});
 function defaults(m) {
@@ -132,7 +133,7 @@ function defaults(m) {
     backend: 0,
     route: track.length > 0,
     candidates: false,
-    roof: !m.leveled,
+    roof: !m.leveled || m.floor === null,
     showGrid: true,
     view: 'iso',
   };
@@ -147,10 +148,11 @@ async function loadFile(file) {
     const { id } = await (await request('import', file, file.name)).json();
     try {
       const m = await waitReady(id);
-      const [cloud, grid, csv] = await Promise.all([
+      const [cloud, grid, csv, legacy] = await Promise.all([
         bytes(id + '/points'),
         bytes(id + '/grid'),
         request(id + '/track').then((r) => r.text()),
+        m.legacy_grid ? bytes(id + '/grid?original=1') : null,
       ]);
       if (cloud.byteLength !== m.points * 20 || grid.byteLength !== m.width * m.height)
         throw Error('地图记录数量不一致');
@@ -162,7 +164,7 @@ async function loadFile(file) {
       survey = { source: { ...m, gridTransform: [...m.origin, m.res] } };
       track = parseTrack(csv, m.t0);
       baseGrid = new Uint8Array(grid);
-      originalScan = {id, source: survey.source, base: baseGrid, track};
+      originalScan = {id, source: survey.source, base: baseGrid, track, legacy: legacy && new Uint8Array(legacy)};
       state = defaults(m);
       setupPoints(cloud);
       $('view').hidden = false;
@@ -181,7 +183,7 @@ function welcome() {
   $('desktop').innerHTML =
     '<header class="app5bar">' +
     brand +
-    '<span class="version">v1.0.1</span></header>' +
+    '<span class="version">v1.0.2</span></header>' +
     '<div class="welcome"><section>' +
     icon('FolderOpen') +
     '<h1>打开扫描地图</h1><p>将树莓派导出的完整 ZIP 或 PCD 文件拖到这里</p><button id="openFile">选择文件</button><small>自动识别点云、栅格、轨迹与录包</small></section></div>' +
@@ -252,14 +254,21 @@ function packageInfo() {
     ['轨迹时长', m.duration ? m.duration.toFixed(2) + ' 秒' : '未记录'],
     ['配准帧数', m.frames ? num(m.frames) : '未记录'],
     ['坐标系', m.leveled ? 'map，Z 轴向上' : '原始坐标系，未确认竖直方向'],
-    ['地面参考', m.floor.toFixed(3) + ' m'],
+    ['地面参考', m.floor === null ? '地面观测不足' : m.floor.toFixed(3) + ' m'],
     ['点云来源', cloudNames[engines.indexOf(m.sourceBackend)] || '原始点云'],
     ['栅格来源', gridNames[methods.indexOf(m.sourceGridMethod)] || '包内栅格'],
   ];
+  if (m.ground_model) {
+    const [a, b] = m.ground_model.plane;
+    const [x, y] = m.ground_model.reference;
+    rows.push(['参考点 XY', '(' + x.toFixed(2) + ', ' + y.toFixed(2) + ') m'],
+      ['地面坡度', (Math.atan(Math.hypot(a, b)) * 180 / Math.PI).toFixed(2) + '°']);
+    if (m.ground_model.tiles?.length) rows.push(['局部高程修正', num(m.ground_model.tiles.length) + ' 块']);
+  }
   if (m.sourceBackend === 'loop' && Number.isInteger(m.reconstruction?.accepted_loops))
     rows.push(['已采用回环', m.reconstruction.accepted_loops + ' 组']);
   if (m.reconstruction?.intensity_preserved === false) rows.push(['反射强度', '重建后未保留']);
-  if (m.note) rows.push(['备注', m.note]);
+  if (m.note) rows.push(['采集备注', m.note]);
   info('<div class="row spread"><h2>扫描包信息</h2><button id="dismiss" aria-label="关闭">' +
     icon('X') + '</button></div><dl id="scanDetails"></dl><p>载入文件</p><div id="scanFiles"></div>', 'summary');
   for (const [k,v] of rows) {
@@ -326,7 +335,9 @@ function notice() {
     $('high').valueAsNumber !== state.cm;
   $('apply').disabled = !pending || b >= 4;
   for (const id of ['checkMap', 'exportMap', 'plan']) $(id).disabled = pending;
-  $('bandHelp').textContent = b >= 4 ? '切换到已接入的后端可继续处理。' : pending ? '参数有变化，请先应用。' : '含起点，不含上限。高度相对地面。';
+  $('bandHelp').textContent = survey.source.floor === null ? '地面观测不足。保留已有栅格，新投影全为未知。' :
+    survey.source.legacy_grid && !pending ? (alg === 0 ? '包内原图沿用旧版地面。' : '已按新地面重建，可切换到包内栅格对照。') :
+    b >= 4 ? '切换到已接入的后端可继续处理。' : pending ? '参数有变化，请先应用。' : '含起点，不含上限。高度相对地面。';
 }
 async function loopDialog(config) {
   let candidates;
@@ -460,6 +471,19 @@ async function exportMap() {
     $('status').textContent = '已生成地图压缩包';
   });
 }
+function sparseGround(pr, m) {
+  if (m.floor === null) return '地面观测不足';
+  const sparse = pr.count[0] + pr.count[1] >= 400 && pr.count[1] * 9 < pr.count[0];
+  if (!m.can_rebuild || state.gridAlgo === 3) return sparse ? '空闲格少，请检查地面覆盖' : '';
+  const [ox, oy, res] = m.gridTransform;
+  let unseen = 0;
+  for (const [, x, y] of track) {
+    const i = Math.floor((x - ox) / res), j = H - 1 - Math.floor((y - oy) / res);
+    if (i < 0 || j < 0 || i >= W || j >= H || pr.data[j * W + i] === 205) unseen++;
+  }
+  return sparse || (track.length >= 20 && unseen > track.length * .8) ?
+    '地面回波稀疏，可切换 OctoMap' : '';
+}
 function renderUI() {
   const pr = getProject(),
     m = survey.source;
@@ -490,7 +514,7 @@ function renderUI() {
  <header class="app5bar">${brand}<div class="project5">${icon('FileArchive')}<strong id="name"></strong><button id="pkgInfo" aria-label="扫描包信息" title="扫描包信息">${icon('Info')}</button></div>
  <button id="openFile" class="import5">${icon('FolderOpen')} 导入扫描包</button></header>
  <aside class="explorer5"><h2>${icon('Files')} 输入文件</h2>
- ${row('Box', '三维点云')}${m.grid_method === 'original' ? row('Grid3x3', '二维栅格') : ''}
+ ${row('Box', '三维点云')}${m.grid_method === 'original' || m.legacy_grid ? row('Grid3x3', '二维栅格') : ''}
  ${track.length ? row('Route', '轨迹') : ''}${m.has_bag ? row('Database', '录包 ' + num(m.frames) + ' 帧') : ''}
  <div class="subsec"><h2>${icon('Layers')} 显示图层</h2>
  ${track.length ? layer('route', 'Route', '行走轨迹') : ''}${layer('roof', 'Layers', '两米以上点云')}${layer('candidates', 'ScanSearch', '清理标记')}${layer('showGrid', 'Map', '二维小地图')}</div>
@@ -504,7 +528,7 @@ function renderUI() {
  <aside class="controls5">
  <section class="options5"><div class="sectop"><h2>${icon('SlidersHorizontal')} 处理设置</h2><button id="resetConfig">恢复默认</button></div>
  <div class="field5"><label for="backend">三维重建</label><select id="backend">${options(cloudNames, state.backend, (i) => i === 0 || originalScan.source.can_rebuild)}</select><p id="cloudHelp"></p><p id="externalTool" class="disabledAlg" hidden>此后端需在外部运行。已有结果可通过「导入扫描包」打开 PCD。</p></div>
- <div class="field5"><label for="gridAlgo">二维建图</label><select id="gridAlgo">${m.grid_method === 'original' ? '<optgroup label="已有地图"><option value="0" ' + (!state.gridAlgo ? 'selected' : '') + '>包内栅格</option></optgroup>' : ''}<optgroup label="重新生成">${[1,3,2].map(i => i===2 || m.can_rebuild ? '<option value="'+i+'" '+(i===state.gridAlgo?'selected':'')+'>'+gridNames[i]+'</option>' : '').join('')}</optgroup></select><p id="gridHelp"></p></div>
+ <div class="field5"><label for="gridAlgo">二维建图</label><select id="gridAlgo">${m.grid_method === 'original' || m.legacy_grid ? '<optgroup label="已有地图"><option value="0" ' + (!state.gridAlgo ? 'selected' : '') + '>包内栅格</option></optgroup>' : ''}<optgroup label="重新生成">${[1,3,2].map(i => i===2 || m.can_rebuild ? '<option value="'+i+'" '+(i===state.gridAlgo?'selected':'')+'>'+gridNames[i]+'</option>' : '').join('')}</optgroup></select><p id="gridHelp"></p></div>
  <form class="field5" id="bandForm"><div class="fieldtitle">净空范围<small>厘米</small></div>
  <div class="band5"><label>起点<input type="number" min="0" max="299" id="low" value="${state.lo}" required></label><span>至</span><label>净高<input type="number" min="20" max="300" id="high" value="${state.cm}" required></label><button id="apply">应用</button></div><p id="bandHelp"></p></form></section>
  <div class="mainActions"><button class="clean" id="checkMap">${icon('ScanSearch')} 检查与清理地图</button><button class="download" id="exportMap">${icon('Download')} 导出地图</button><button id="plan">查看导出方案 ${icon('ChevronRight')}</button></div>
@@ -513,7 +537,7 @@ function renderUI() {
  ${m.duration ? '<span>' + icon('Clock') + m.duration.toFixed(1) + ' 秒</span>' : ''}
  <span>${+(m.res * 100).toFixed(3)} cm / 格</span>
  <span>${gridNames[state.gridAlgo]}　${pr.lo}–${pr.hi} cm</span>
- ${pr.count[0] + pr.count[1] >= 400 && pr.count[1] * 9 < pr.count[0] ? '<span class="sparse" title="已知栅格中，空闲不足 10%。检查地面覆盖和净空设置。">空闲格少，请检查地面覆盖</span>' : ''}
+ <span class="sparse">${sparseGround(pr, m)}</span>
  <span class="statusEnd" id="status">${N - pr.outPoints ? '已删除 ' + num(N - pr.outPoints) + ' 点' : '原文件只读'}</span></footer>`;
   $('name').textContent = m.sourceName;
   $('pkgInfo').onclick = packageInfo;

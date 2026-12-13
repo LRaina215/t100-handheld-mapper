@@ -75,6 +75,10 @@ class BackendTests(unittest.TestCase):
         scanio.rebuild(result, 4, 25, lambda _: None, method='ray')
         self.assertEqual(pgm, (result/'map.pgm').read_bytes())
         report = json.loads((result/'processing.json').read_text())
+        self.assertEqual(meta['ground_model'], report['ground_model'])
+        self.assertEqual(meta['floor'], meta['ground_model']['reference'][2])
+        # KISS-ICP receives every fifth sample, including wall returns near the floor.
+        self.assertAlmostEqual(meta['floor'], -1., delta=.005)
         return list(scanio.frames(result)), report
 
     def test_loop_updates_cloud_and_sensor_in_the_same_frame(self):
