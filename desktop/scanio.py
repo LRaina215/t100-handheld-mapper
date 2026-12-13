@@ -292,7 +292,7 @@ def _save(work, meta):
     return meta
 
 
-def rebuild(work, lo, hi, progress=print):
+def rebuild(work, lo, hi, progress=print, method="ray"):
     work = Path(work)
     meta = _json(work / REPORT)
     if not meta.get("can_rebuild"):
@@ -303,10 +303,20 @@ def rebuild(work, lo, hi, progress=print):
         raise ValueError(
             "高度上下限应为整数厘米，且 0 ≤ 下限 < 上限，上限在 20 至 300 之间"
         )
-    progress("按原始录包重新计算射线净空")
-    pixels, origin, frames_seen = _ray(work, meta, lo, hi, progress)
+    if method == "octomap":
+        if __package__:
+            from .octo_grid import raster
+        else:
+            from octo_grid import raster
+        progress("按录包逐帧更新 OctoMap")
+        pixels, origin, frames_seen = raster(frames(work), meta, lo, hi, progress)
+    elif method == "ray":
+        progress("按原始录包重新计算射线净空")
+        pixels, origin, frames_seen = _ray(work, meta, lo, hi, progress)
+    else:
+        raise ValueError("未知的录包建图方式")
     _write_raster(work, _place(pixels, origin, meta), meta["origin"], meta["res"])
-    meta.update(lo=lo, hi=hi, frames=frames_seen, grid_method="ray")
+    meta.update(lo=lo, hi=hi, frames=frames_seen, grid_method=method)
     return _save(work, meta)
 
 
@@ -396,6 +406,9 @@ def _load(source, work, progress):
     meta = dict(
         id=str(scan.get("id") or exported.get("id") or source.stem),
         files=files,
+        note=str(scan.get("note") or exported.get("note") or ""),
+        recording=str(scan.get("replay_title") or exported.get("recording") or ""),
+        acquisition=str(scan.get("source") or exported.get("acquisition") or ""),
         has_bag=bag,
         can_rebuild=bag,
         frame="map" if leveled else "pcd",
@@ -441,7 +454,15 @@ def _load(source, work, progress):
             raise ValueError("processing.json 与地图的点数、栅格尺寸或坐标不一致")
     backend = exported.get("backend")
     method = exported.get("grid_method") if supplied else meta["grid_method"]
-    meta["sourceBackend"] = "fusion" if backend == "fusion" else "original"
-    meta["sourceGridMethod"] = method if method in ("ray", "projection") else "original"
+    meta["sourceBackend"] = backend if backend in ("fusion", "loop", "kiss") else "original"
+    if meta["sourceBackend"] in ("loop", "kiss"):
+        details = exported.get("reconstruction", exported)
+        meta["reconstruction"] = {
+            k: details[k] for k in (
+                "pairs", "accepted_loops", "max_trajectory_shift_m", "voxel_m",
+                "anchor_stamp_ns", "pose_stamp_ns", "profile", "intensity_preserved",
+            ) if k in details
+        }
+    meta["sourceGridMethod"] = method if method in ("ray", "projection", "octomap") else "original"
     _write_raster(work, pixels, origin, meta["res"])
     return _save(work, meta)

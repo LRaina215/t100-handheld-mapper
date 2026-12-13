@@ -190,8 +190,9 @@ def open_scan(source):
             stats = scan.get('map_preview', {})
             counts = scan.get('topics', {})
             scan_id = scan.get('id')
-            if scan.get('source') != 'live' or not scan_id:
-                raise ValueError('需要有本次实扫标识和重力调平元数据的扫描包')
+            source_type = str(scan.get('source') or '')
+            if not scan_id or (source_type not in ('live', 'offline') and not source_type.startswith('external-')):
+                raise ValueError('需要有本次扫描标识和重力调平元数据的扫描包')
         elif (folder/'map-stats.json').is_file():
             stats = json.loads((folder/'map-stats.json').read_text())
             scan_id = source.stem.removesuffix('-Zup') if source.is_file() else source.name.removesuffix('-Zup')

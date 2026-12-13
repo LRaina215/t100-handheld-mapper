@@ -2,18 +2,13 @@
 import argparse
 import math
 import socket
+import select
 import socketserver
 import struct
 import threading
 import time
 
 import numpy as np
-import rclpy
-from geometry_msgs.msg import QuaternionStamped
-from nav_msgs.msg import Odometry
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Imu, PointCloud2, PointField
 
 from gravity_frame import PreviewGravity, apply_quaternion, product
 
@@ -23,8 +18,67 @@ MAX_POINTS = 300_000
 MAX_POSES = 24_000
 
 
+# T1I1 clients receive XYZI. Silent 0.24 clients still get the original XYZ stream.
+DENSE_POINTS = 1_200_000
+PF = {1:'i1', 2:'u1', 3:'i2', 4:'u2', 5:'i4', 6:'u4', 7:'f4', 8:'f8'}
+
+
+def cloud_points(msg):
+    """Preserve measured intensity or reflectivity; NaN explicitly marks missing values."""
+    fields = {f.name: f for f in msg.fields if f.datatype in PF}
+    if not all(k in fields for k in 'xyz'):
+        return None
+    names = list('xyz')
+    for field in ('intensity', 'reflectivity'):
+        if field in fields:
+            names.append(field)
+            break
+    endian = '>' if msg.is_bigendian else '<'
+    dtype = np.dtype({'names': names, 'formats': [endian + PF[fields[k].datatype] for k in names],
+                      'offsets': [fields[k].offset for k in names], 'itemsize': msg.point_step})
+    view = np.ndarray((msg.height,msg.width), buffer=msg.data, dtype=dtype, strides=(msg.row_step,msg.point_step))
+    points = np.empty((msg.height*msg.width,4),dtype='<f4')
+    for i,name in enumerate(names):
+        points[:,i] = view[name].ravel()
+    if len(names) == 3:
+        points[:,3] = np.nan
+    return points[np.isfinite(points[:,:3]).all(axis=1)]
+
+
+class PreviewCloud:
+    def __init__(self, voxel, limit):
+        self.voxel = voxel
+        self.limit = limit
+        self.cells = set()
+        self.chunks = []
+        self.revision = 0
+
+    def add(self, points):
+        """One first return per voxel, independent of intensity. Only affects preview."""
+        if not len(points):
+            return points
+        # 21 bits per axis, matching bag_to_pcd; packing avoids a Python tuple per voxel.
+        q = np.floor(points[:,:3] / self.voxel).astype(np.int64)
+        keys = ((q[:,0] & 0x1fffff) << 42) | ((q[:,1] & 0x1fffff) << 21) | (q[:,2] & 0x1fffff)
+        cells, first = np.unique(keys, return_index=True)
+        unseen = np.fromiter((k not in self.cells for k in cells.tolist()), bool, len(cells))
+        self.cells.update(cells[unseen].tolist())
+        selected = points[np.sort(first[unseen])]
+        if len(selected):
+            self.chunks.append(selected.tobytes())
+        if len(self.cells) > self.limit:
+            prior = np.frombuffer(b''.join(self.chunks), dtype='<f4').reshape(-1,4)
+            self.voxel *= 2
+            self.cells.clear()
+            self.chunks.clear()
+            self.revision += 1
+            self.add(prior)
+        return selected
+
+
 class Preview:
     def __init__(self, node):
+        from geometry_msgs.msg import QuaternionStamped
         self.node = node
         self.changed = threading.Condition()
         self.generation = 0
@@ -38,9 +92,8 @@ class Preview:
         self.frame = ''
         self.gravity = PreviewGravity()
         self.alignment = None
-        self.voxel = 0.10
-        self.cells = set()
-        self.chunks = []
+        self.dense = PreviewCloud(.05,DENSE_POINTS)
+        self.legacy = PreviewCloud(.10,MAX_POINTS)
         self.poses = []
         self.generation += 1
 
@@ -73,38 +126,14 @@ class Preview:
             if self.alignment is None:
                 self.gravity.add_imu(stamp, (a.x, a.y, a.z), (w.x, w.y, w.z))
 
-    def add(self, xyz):
-        if not len(xyz):
-            return
-        cells, indices = np.unique(np.floor(xyz / self.voxel).astype(np.int64), axis=0, return_index=True)
-        selected = []
-        for cell, index in zip(cells.tolist(), indices):
-            key = tuple(cell)
-            if key not in self.cells:
-                self.cells.add(key)
-                selected.append(index)
-        if selected:
-            self.chunks.append(np.ascontiguousarray(xyz[selected], dtype='<f4').tobytes())
-        if len(self.cells) > MAX_POINTS:
-            prior = np.frombuffer(b''.join(self.chunks), dtype='<f4').reshape(-1, 3)
-            self.voxel *= 2
-            self.cells.clear()
-            self.chunks.clear()
-            self.generation += 1
-            self.add(prior)
-
     def cloud(self, msg, info):
-        fields = {f.name: f for f in msg.fields}
-        if not all(k in fields and fields[k].datatype == PointField.FLOAT32 for k in 'xyz'):
+        points = cloud_points(msg)
+        if points is None:
             return
-        dtype = np.dtype({'names': list('xyz'), 'formats': [('>' if msg.is_bigendian else '<')+'f4']*3,
-                          'offsets': [fields[k].offset for k in 'xyz'], 'itemsize': msg.point_step})
-        view = np.ndarray((msg.height,msg.width), buffer=msg.data, dtype=dtype, strides=(msg.row_step,msg.point_step))
-        xyz = np.column_stack([view[k].ravel() for k in 'xyz'])
-        xyz = xyz[np.isfinite(xyz).all(axis=1)]
         with self.changed:
             self.source('cloud', info, msg.header, msg.header.frame_id)
-            self.add(xyz)
+            novel = self.dense.add(points)
+            self.legacy.add(novel if self.dense.voxel <= self.legacy.voxel else points)
             self.changed.notify_all()
 
     def pose(self, msg, info):
@@ -121,6 +150,7 @@ class Preview:
                     if self.alignment is not None:
                         self.node.get_logger().info('实时三维预览与二维栅格已取得共同的重力基准')
                 if self.alignment is not None:
+                    from geometry_msgs.msg import QuaternionStamped
                     update = QuaternionStamped()
                     update.header = msg.header
                     update.quaternion.x, update.quaternion.y, update.quaternion.z, update.quaternion.w = self.alignment.tolist()
@@ -137,13 +167,14 @@ class Preview:
         return self.frame != 'camera_init' or self.alignment is not None
 
 
-def aligned_payload(xyz, path, alignment):
+def aligned_payload(xyz, path, alignment, stride=3):
     if alignment is None:
         return xyz, path
     rotation = apply_quaternion(alignment, np.eye(3)).T
     if xyz:
-        points = np.frombuffer(xyz, dtype='<f4').reshape(-1, 3)
-        xyz = np.asarray(points @ rotation.T, dtype='<f4').tobytes()
+        points = np.frombuffer(xyz, dtype='<f4').reshape(-1, stride).copy()
+        points[:, :3] = points[:, :3] @ rotation.T
+        xyz = points.tobytes()
     if path:
         poses = np.frombuffer(path, dtype='<f4').reshape(-1, 7).copy()
         poses[:, :3] = poses[:, :3] @ rotation.T
@@ -161,30 +192,41 @@ class Viewer(socketserver.BaseRequestHandler):
         self.request.settimeout(5)
         self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
+            extended = False
+            if select.select([self.request], [], [], .35)[0]:
+                extended = self.request.makefile('rb').read(4) == b'T1I1'
+            def cloud():
+                return state.dense if extended else state.legacy
+            def revision():
+                return state.generation, cloud().revision
             while True:
                 with state.changed:
-                    state.changed.wait_for(lambda: generation != state.generation or
-                                           (state.available() and (points < len(state.chunks) or poses < len(state.poses))),
+                    state.changed.wait_for(lambda: generation != revision() or
+                                           (state.available() and (points < len(cloud().chunks) or poses < len(state.poses))),
                                            timeout=2)
-                    reset = generation != state.generation
+                    reset = generation != revision()
                     if reset:
-                        generation, points, poses = state.generation, 0, 0
+                        generation, points, poses = revision(), 0, 0
+                        spacing_cm = round(cloud().voxel*100)
                         snapshot_pending = True
                     data, path = [], b''
                     alignment = state.alignment
                     end_snapshot = False
                     if state.available():
-                        data = state.chunks[points:]
+                        data = cloud().chunks[points:]
                         path = b''.join(state.poses[poses:])
-                        points, poses = len(state.chunks), len(state.poses)
+                        points, poses = len(cloud().chunks), len(state.poses)
                         if snapshot_pending and state.frame and poses:
                             snapshot_pending = False
                             end_snapshot = True
                 if reset:
                     self.request.sendall(HEADER.pack(b'T1M1',1,0))
-                xyz, path = aligned_payload(b''.join(data), path, alignment)
-                if xyz:
-                    self.request.sendall(HEADER.pack(b'T1M1',2,len(xyz)//12)+xyz)
+                    if extended:
+                        self.request.sendall(HEADER.pack(b'T1M1',6,spacing_cm))
+                xyzi, path = aligned_payload(b''.join(data), path, alignment, stride=4)
+                if xyzi:
+                    payload = xyzi if extended else np.frombuffer(xyzi, '<f4').reshape(-1,4)[:,:3].tobytes()
+                    self.request.sendall(HEADER.pack(b'T1M1',5 if extended else 2,len(xyzi)//16)+payload)
                 if path:
                     self.request.sendall(HEADER.pack(b'T1M1',3,len(path)//POSE.size)+path)
                 if end_snapshot:
@@ -203,6 +245,11 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 def main():
+    import rclpy
+    from nav_msgs.msg import Odometry
+    from rclpy.node import Node
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import Imu, PointCloud2
     parser = argparse.ArgumentParser()
     parser.add_argument('--bind',default='10.42.75.1')
     parser.add_argument('--port',type=int,default=31881)

@@ -192,6 +192,31 @@ class WorkbenchTest(unittest.TestCase):
             for value, angle in zip(view[3:], rotation[-1:] + rotation[:3]):
                 self.assertAlmostEqual(float(value), angle)
 
+    def test_octomap_roundtrip_and_recording_requirements(self):
+        with TemporaryDirectory() as folder:
+            url, original = self.upload("source.zip", sample(Path(folder)).read_bytes())
+        before = self.request(url + "points")
+        self.request(url + "rebuild?lo=4&hi=25&method=octomap", b"")
+        result = self.wait(url)
+        for key in ("origin", "width", "height", "floor", "res", "frames"):
+            self.assertEqual(result[key], original[key], key)
+        self.assertEqual(result["grid_method"], "octomap")
+        grid = self.request(url + "grid")
+        self.assertEqual(len(grid), result["width"] * result["height"])
+        self.assertIn(0, grid)
+        self.assertLessEqual(set(grid), {0, 205, 254})
+        data = self.request(url + "export?method=octomap", bytes(3) + grid)
+        again, meta = self.upload("result.zip", data)
+        self.assertEqual(meta["sourceGridMethod"], "octomap")
+        self.assertEqual(self.request(again + "grid"), grid)
+        self.assertEqual(self.request(again + "points"), before)
+        self.request(again + "candidates", status=400)
+        self.request(again + "reconstruct?method=kiss", b"[]", status=400)
+        self.request(url + "reconstruct?method=loop", b"[[0,1]]", status=400)
+        self.request(url + "rebuild?lo=8&hi=25&method=ray", b"")
+        self.assertEqual(self.wait(url)["grid_method"], "ray")
+        self.assertEqual(self.request(url + "points"), before)
+
     def test_standalone_pcl_compressed(self):
         # PCL stores each field in a contiguous block. Use LZF literal runs.
         widths = [4, 2, 4, 1, 4, 3, 8]

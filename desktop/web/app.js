@@ -1,10 +1,21 @@
 'use strict';
 const $ = (id) => document.getElementById(id),
   num = (n) => n.toLocaleString('zh-CN');
-const methods = ['original', 'ray', 'projection'],
-  gridNames = ['包内栅格', '射线净空', '点云高度投影'];
-const engines = ['original', 'fusion'],
-  cloudNames = ['原始点云', '多帧稳定融合'];
+const methods = ['original', 'ray', 'projection', 'octomap'],
+  gridNames = ['包内栅格', '射线净空法', '点云高度投影', 'OctoMap'];
+const engines = ['original', 'fusion', 'loop', 'kiss', 'glim', 'kiss-slam'],
+  cloudNames = ['沿用原始点云', '多帧稳定融合', '位姿图优化', 'KISS-ICP', 'GLIM', 'KISS-SLAM'];
+const cloudTips = [
+  '保留输入点的精度与字段，适合定位地图精修。',
+  '保留至少两帧观测到的 5 cm 体素。适合减少动态残影，可能损失细节。',
+  '用同一地点的两次观测修正轨迹。适合绕行后门框或墙面出现重影的场景。',
+  '独立重建轨迹，适合对照原图。输出点云不保留反射强度。',
+  '通过点云和惯性测量联合优化轨迹，适合长距离或多次往返的采集。',
+  '从激光帧估计运动并检测回环，适合反复经过相同地点的路线。',
+];
+const engineLinks = ['', '', '', 'https://github.com/PRBonn/kiss-icp',
+  'https://github.com/koide3/glim', 'https://github.com/PRBonn/kiss-slam'];
+let originalScan;
 const colors = ['#d4e6e5', '#527681', '#0b1921'],
   labels = ['占据', '空闲', '未知'],
   gridBackground = colors[2];
@@ -143,7 +154,7 @@ async function loadFile(file) {
       ]);
       if (cloud.byteLength !== m.points * 20 || grid.byteLength !== m.width * m.height)
         throw Error('地图记录数量不一致');
-      const old = session;
+      const old = session, previous = originalScan?.id;
       session = id;
       W = m.width;
       H = m.height;
@@ -151,11 +162,13 @@ async function loadFile(file) {
       survey = { source: { ...m, gridTransform: [...m.origin, m.res] } };
       track = parseTrack(csv, m.t0);
       baseGrid = new Uint8Array(grid);
+      originalScan = {id, source: survey.source, base: baseGrid, track};
       state = defaults(m);
       setupPoints(cloud);
       $('view').hidden = false;
       renderUI();
       if (old) closeScan(old);
+      if (previous && previous !== old) closeScan(previous);
     } catch (e) {
       closeScan(id);
       throw e;
@@ -168,7 +181,7 @@ function welcome() {
   $('desktop').innerHTML =
     '<header class="app5bar">' +
     brand +
-    '<span class="version">v1.0.0</span></header>' +
+    '<span class="version">v1.0.1</span></header>' +
     '<div class="welcome"><section>' +
     icon('FolderOpen') +
     '<h1>打开扫描地图</h1><p>将树莓派导出的完整 ZIP 或 PCD 文件拖到这里</p><button id="openFile">选择文件</button><small>自动识别点云、栅格、轨迹与录包</small></section></div>' +
@@ -228,6 +241,35 @@ function info(html, cl = '') {
   $('dismiss').onclick = closeInfo;
   $('dismiss').focus();
 }
+function packageInfo() {
+  const m = survey.source;
+  const label = m.acquisition === 'live' ? '现场实扫' : m.acquisition ? '录包重建' : '本机导入';
+  const timestamp = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-/.exec(m.id);
+  const time = timestamp ? timestamp.slice(1, 4).join('-') + ' ' + timestamp.slice(4).join(':') : '未记录';
+  const rows = [
+    ['文件', m.sourceName], ['来源', m.recording || label],
+    ['扫描编号', m.id], ['设备记录时间', time],
+    ['轨迹时长', m.duration ? m.duration.toFixed(2) + ' 秒' : '未记录'],
+    ['配准帧数', m.frames ? num(m.frames) : '未记录'],
+    ['坐标系', m.leveled ? 'map，Z 轴向上' : '原始坐标系，未确认竖直方向'],
+    ['地面参考', m.floor.toFixed(3) + ' m'],
+    ['点云来源', cloudNames[engines.indexOf(m.sourceBackend)] || '原始点云'],
+    ['栅格来源', gridNames[methods.indexOf(m.sourceGridMethod)] || '包内栅格'],
+  ];
+  if (m.sourceBackend === 'loop' && Number.isInteger(m.reconstruction?.accepted_loops))
+    rows.push(['已采用回环', m.reconstruction.accepted_loops + ' 组']);
+  if (m.reconstruction?.intensity_preserved === false) rows.push(['反射强度', '重建后未保留']);
+  if (m.note) rows.push(['备注', m.note]);
+  info('<div class="row spread"><h2>扫描包信息</h2><button id="dismiss" aria-label="关闭">' +
+    icon('X') + '</button></div><dl id="scanDetails"></dl><p>载入文件</p><div id="scanFiles"></div>', 'summary');
+  for (const [k,v] of rows) {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = k;
+    dd.textContent = v;
+    $('scanDetails').append(dt,dd);
+  }
+  $('scanFiles').textContent = m.files.join('、');
+}
 function plan() {
   const m = survey.source,
     pr = getProject();
@@ -236,12 +278,12 @@ function plan() {
       icon('X') +
       '</button></div>' +
       '<p>map.pcd</p>' +
-      cloudNames[state.backend] +
+      (state.backend ? cloudNames[state.backend] : cloudNames[engines.indexOf(m.sourceBackend)]) +
       '，将写入 ' +
       num(pr.outPoints) +
       ' 点。仅隐藏的点也会保留。' +
       '<p>map.pgm 和 map.yaml</p>' +
-      gridNames[state.gridAlgo] +
+      (state.gridAlgo ? gridNames[state.gridAlgo] : gridNames[methods.indexOf(m.sourceGridMethod)]) +
       '，净空范围 ' +
       pr.lo +
       '–' +
@@ -260,29 +302,74 @@ function plan() {
 function notice() {
   const alg = +$('gridAlgo').value,
     b = +$('backend').value;
-  $('cloudHelp').textContent = b
-    ? '保留至少两帧观测到的 5 cm 体素。适合减少动态残影，可能损失细节。'
-    : '保留输入点的精度与字段，适合定位地图精修。';
+  $('cloudHelp').textContent = cloudTips[b];
+  if (engineLinks[b]) {
+    const link = document.createElement('a');
+    link.textContent = ' 项目说明 ↗';
+    link.href = engineLinks[b];
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    $('cloudHelp').append(link);
+  }
+  $('externalTool').hidden = b < 4;
+  $('apply').textContent = b === 2 && b !== state.backend ? '选回环' : '应用';
   $('gridHelp').textContent = [
     '沿用包内二维图和原点。调整净空后将重新建图。',
     '用录包逐帧追踪光束，区分空闲与未观测区域。',
     '按局部地面以上的高度筛选障碍。适合缺少录包的点云。',
+    '逐帧更新三维占据概率，再按高度投影。适合地面回波稀疏的长走廊。',
   ][alg];
   const pending =
     alg !== state.gridAlgo ||
     b !== state.backend ||
     $('low').valueAsNumber !== state.lo ||
     $('high').valueAsNumber !== state.cm;
-  $('apply').disabled = !pending;
+  $('apply').disabled = !pending || b >= 4;
   for (const id of ['checkMap', 'exportMap', 'plan']) $(id).disabled = pending;
-  $('bandHelp').textContent = pending ? '参数有变化，请先应用。' : '含起点，不含上限。高度相对地面。';
+  $('bandHelp').textContent = b >= 4 ? '切换到已接入的后端可继续处理。' : pending ? '参数有变化，请先应用。' : '含起点，不含上限。高度相对地面。';
+}
+async function loopDialog(config) {
+  let candidates;
+  await task('正在查找重访位置', async () => {
+    candidates = (await (await request(originalScan.id + '/candidates')).json()).pairs;
+  });
+  if (!candidates) return;
+  info('<div class="row spread"><h2>选择重访位置</h2><button id="dismiss" aria-label="关闭">' +
+    icon('X') + '</button></div><p>选择曾经两次经过的同一地点，时间从轨迹首帧开始。</p>' +
+    '<form id="selectLoops"><div id="pairs"></div><div class="manualPair">' +
+    '<label>初次经过（秒）<input type="number" min="0" step="any" id="firstTime"></label>' +
+    '<label>再次经过（秒）<input type="number" min="0" step="any" id="secondTime"></label></div>' +
+    '<div id="loopError" role="alert"></div><button class="runLoop">优化轨迹并重建</button></form>', 'summary');
+  if (!candidates.length) $('pairs').textContent = '没有检测到相邻的重访位置，可手动填写一对时间。';
+  candidates.forEach(({first, revisit, distance}, i) => {
+    const line = document.createElement('label'), box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = i;
+    line.append(box, first.toFixed(2) + ' s　→　' + revisit.toFixed(2) + ' s　相距 ' + distance.toFixed(2) + ' m');
+    $('pairs').append(line);
+  });
+  $('selectLoops').onsubmit = (e) => {
+    e.preventDefault();
+    const pairs = Array.from($('pairs').querySelectorAll('input:checked'), (c) => {
+      const row = candidates[c.value];
+      return [row.first, row.revisit];
+    });
+    if ($('firstTime').value || $('secondTime').value)
+      pairs.push([$('firstTime').valueAsNumber, $('secondTime').valueAsNumber]);
+    if (!pairs.length || pairs.some(([a,b]) => !(a >= 0 && b - a > 2 && b <= originalScan.source.duration + .006))) {
+      $('loopError').textContent = '请选择重访位置，或填写扫描范围内相隔大于 2 秒的两个时间。';
+      return;
+    }
+    closeInfo();
+    runConfig(config, pairs);
+  };
 }
 async function apply() {
-  const m = survey.source;
   const lo = $('low').valueAsNumber,
     cm = $('high').valueAsNumber,
     backend = +$('backend').value,
     gridAlgo = +$('gridAlgo').value;
+  if (backend >= 4) return;
   if (!Number.isInteger(lo) || !Number.isInteger(cm) || lo < 0 || lo >= cm || cm < 20 || cm > 300)
     return alert('请设置整数厘米。起点至少为 0 且低于净高，净高范围为 20–300 cm。');
   const switched = backend !== state.backend;
@@ -290,28 +377,62 @@ async function apply() {
     renderUI();
     return;
   }
+  const config = {lo, cm, backend, gridAlgo};
+  if (switched && backend === 2) return loopDialog(config);
+  return runConfig(config, []);
+}
+async function runConfig({lo, cm, backend, gridAlgo}, pairs) {
   await task('正在生成地图', async () => {
-    let cloud, grid;
-    if (switched) {
-      if (backend) {
-        await request(session + '/fusion', '');
-        await waitReady(session);
+    const old = session, switched = backend !== state.backend;
+    let next = old, cloud, grid, newScan;
+    try {
+      if (switched) {
+        next = originalScan.id;
+        if (backend === 2 || backend === 3) {
+          const res = await request(next + '/reconstruct?method=' + engines[backend], JSON.stringify(pairs));
+          next = (await res.json()).id;
+          const m = await waitReady(next);
+          const [csv, base] = await Promise.all([request(next + '/track').then(r => r.text()), bytes(next + '/grid')]);
+          newScan = {source: {...m, gridTransform: [...m.origin, m.res]}, base: new Uint8Array(base), track: parseTrack(csv, m.t0)};
+        } else {
+          if (backend === 1) {
+            await request(next + '/fusion', '');
+            await waitReady(next);
+          }
+          newScan = originalScan;
+        }
+        cloud = await bytes(next + '/points?backend=' + (backend === 1 ? 'fusion' : 'original'));
       }
-      cloud = await bytes(session + '/points?backend=' + engines[backend]);
+      const key = [gridAlgo, lo, cm].join('/');
+      if ((gridAlgo === 1 || gridAlgo === 3) && (switched || !bases.has(key))) {
+        await request(next + '/rebuild?lo=' + lo + '&hi=' + cm + '&method=' + methods[gridAlgo], '');
+        await waitReady(next);
+        grid = new Uint8Array(await bytes(next + '/grid'));
+      }
+      if (switched) {
+        const m = newScan.source;
+        if (cloud.byteLength % 20 || newScan.base.length !== m.width*m.height)
+          throw Error('重建地图记录数量不一致');
+        session = next;
+        survey = {source: m};
+        W = m.width;
+        H = m.height;
+        L = W*H;
+        baseGrid = newScan.base;
+        track = newScan.track;
+        state = defaults(m);
+        if (gridAlgo === 0) {lo = m.lo; cm = m.hi;}
+        setupPoints(cloud);
+      }
+      Object.assign(state, {lo, cm, gridAlgo, backend});
+      if (grid) putGrid(grid);
+      renderUI();
+      if (old !== next && old !== originalScan.id) closeScan(old);
+    } catch (e) {
+      if (next !== originalScan.id && next !== old) closeScan(next);
+      renderUI();
+      throw e;
     }
-    const key = [gridAlgo, lo, cm].join('/');
-    if (gridAlgo === 1 && (switched || !bases.has(key))) {
-      await request(session + '/rebuild?lo=' + lo + '&hi=' + cm, '');
-      await waitReady(session);
-      grid = new Uint8Array(await bytes(session + '/grid'));
-    }
-    Object.assign(state, { lo, cm, gridAlgo, backend });
-    if (switched) {
-      state.view = 'iso';
-      setupPoints(cloud);
-    }
-    if (grid) putGrid(grid);
-    renderUI();
   });
 }
 async function exportMap() {
@@ -322,7 +443,7 @@ async function exportMap() {
     for (let i = 0; i < N; i++) payload[i] = +isRemoved(pr, i);
     payload.set(pr.data, N);
     const params = new URLSearchParams({
-      backend: engines[state.backend],
+      backend: state.backend === 1 ? 'fusion' : 'original',
       method: methods[state.gridAlgo],
       lo: pr.lo,
       hi: pr.hi,
@@ -366,7 +487,7 @@ function renderUI() {
       )
       .join('');
   $('desktop').innerHTML = `
- <header class="app5bar">${brand}<div class="project5">${icon('FileArchive')}<strong id="name"></strong></div>
+ <header class="app5bar">${brand}<div class="project5">${icon('FileArchive')}<strong id="name"></strong><button id="pkgInfo" aria-label="扫描包信息" title="扫描包信息">${icon('Info')}</button></div>
  <button id="openFile" class="import5">${icon('FolderOpen')} 导入扫描包</button></header>
  <aside class="explorer5"><h2>${icon('Files')} 输入文件</h2>
  ${row('Box', '三维点云')}${m.grid_method === 'original' ? row('Grid3x3', '二维栅格') : ''}
@@ -378,12 +499,12 @@ function renderUI() {
  <div class="tally">栅格尺寸<b>${W} × ${H}</b></div>
  ${labels.map((v, i) => '<div class="tally"><i style="background:' + colors[i] + '"></i>' + v + '<b>' + num(pr.count[i]) + '</b></div>').join('')}</div></aside>
  <div class="cam5"><button id="isoView" class="${state.view === 'iso' ? 'chosen' : ''}">${icon('Box')}三维</button><button id="topView" class="${state.view === 'top' ? 'chosen' : ''}">${icon('Grid2x2')}俯视</button><button id="all" title="适应全部点云" aria-label="适应全部点云">${icon('Maximize2')}</button></div>
- <div class="viewLegend">低<i></i>高</div>
+ <div class="viewLegend" id="legend"></div>
  <button id="map5" class="inset5" ${state.showGrid ? '' : 'hidden'}><canvas id="mini"></canvas><span class="cap5">二维栅格</span><span class="grow5">${icon('Expand')}</span></button>
  <aside class="controls5">
  <section class="options5"><div class="sectop"><h2>${icon('SlidersHorizontal')} 处理设置</h2><button id="resetConfig">恢复默认</button></div>
- <div class="field5"><label for="backend">三维点云</label><select id="backend">${options(cloudNames, state.backend, (i) => i === 0 || m.can_rebuild)}</select><p id="cloudHelp"></p></div>
- <div class="field5"><label for="gridAlgo">二维栅格</label><select id="gridAlgo">${options(gridNames, state.gridAlgo, (i) => [m.grid_method === 'original', m.can_rebuild, true][i])}</select><p id="gridHelp"></p></div>
+ <div class="field5"><label for="backend">三维重建</label><select id="backend">${options(cloudNames, state.backend, (i) => i === 0 || originalScan.source.can_rebuild)}</select><p id="cloudHelp"></p><p id="externalTool" class="disabledAlg" hidden>此后端需在外部运行。已有结果可通过「导入扫描包」打开 PCD。</p></div>
+ <div class="field5"><label for="gridAlgo">二维建图</label><select id="gridAlgo">${m.grid_method === 'original' ? '<optgroup label="已有地图"><option value="0" ' + (!state.gridAlgo ? 'selected' : '') + '>包内栅格</option></optgroup>' : ''}<optgroup label="重新生成">${[1,3,2].map(i => i===2 || m.can_rebuild ? '<option value="'+i+'" '+(i===state.gridAlgo?'selected':'')+'>'+gridNames[i]+'</option>' : '').join('')}</optgroup></select><p id="gridHelp"></p></div>
  <form class="field5" id="bandForm"><div class="fieldtitle">净空范围<small>厘米</small></div>
  <div class="band5"><label>起点<input type="number" min="0" max="299" id="low" value="${state.lo}" required></label><span>至</span><label>净高<input type="number" min="20" max="300" id="high" value="${state.cm}" required></label><button id="apply">应用</button></div><p id="bandHelp"></p></form></section>
  <div class="mainActions"><button class="clean" id="checkMap">${icon('ScanSearch')} 检查与清理地图</button><button class="download" id="exportMap">${icon('Download')} 导出地图</button><button id="plan">查看导出方案 ${icon('ChevronRight')}</button></div>
@@ -395,6 +516,11 @@ function renderUI() {
  ${pr.count[0] + pr.count[1] >= 400 && pr.count[1] * 9 < pr.count[0] ? '<span class="sparse" title="已知栅格中，空闲不足 10%。检查地面覆盖和净空设置。">空闲格少，请检查地面覆盖</span>' : ''}
  <span class="statusEnd" id="status">${N - pr.outPoints ? '已删除 ' + num(N - pr.outPoints) + ' 点' : '原文件只读'}</span></footer>`;
   $('name').textContent = m.sourceName;
+  $('pkgInfo').onclick = packageInfo;
+  const showLegend = () => {
+    $('legend').innerHTML = state.candidates ? '<span class="out">外围孤岛</span><span class="sus">疑似人影</span><span class="unc">待复核</span>' : '低<i></i>高';
+  };
+  showLegend();
   $('openFile').onclick = choose;
   for (const id of ['route', 'roof', 'candidates', 'showGrid'])
     if ($(id))
@@ -404,6 +530,7 @@ function renderUI() {
         $(id).setAttribute('aria-pressed', state[id]);
         $(id).querySelector('span').innerHTML = icon(state[id] ? 'Eye' : 'EyeOff');
         $('map5').hidden = !state.showGrid;
+        showLegend();
         draw();
         drawMap($('mini'));
       };
@@ -450,14 +577,17 @@ function renderUI() {
     notice();
   };
   $('backend').onchange = () => {
-    if (+$('backend').value === 1) $('gridAlgo').value = 2;
+    const selected = +$('backend').value;
+    if (selected === 1) $('gridAlgo').value = 2;
+    if (selected >= 2 && selected <= 3 && +$('gridAlgo').value === 0) $('gridAlgo').value = 1;
     notice();
   };
   $('resetConfig').onclick = () => {
-    $('gridAlgo').value = methods.indexOf(m.grid_method);
+    const orig = originalScan.source;
+    $('gridAlgo').value = methods.indexOf(orig.grid_method);
     $('backend').value = 0;
-    $('low').value = m.lo;
-    $('high').value = m.hi;
+    $('low').value = orig.lo;
+    $('high').value = orig.hi;
     notice();
   };
   $('checkMap').onclick = () => {
@@ -541,6 +671,9 @@ window.ondrop = (e) => {
   loadFile(e.dataTransfer.files[0]);
 };
 setInterval(() => {
-  if (session && !busy) request(session + '/info').catch(() => {});
+  if (session && !busy) {
+    request(session + '/info').catch(() => {});
+    if (originalScan.id !== session) request(originalScan.id + '/info').catch(() => {});
+  }
 }, 120000);
 welcome();

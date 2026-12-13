@@ -154,6 +154,8 @@ public final class ScanActivity extends Activity {
                 if(id!=generation) return;
                 active=s; s.connect(new InetSocketAddress(HOST,PORT),2500);s.setSoTimeout(8000);
                 if(id!=generation)return;
+                // A legacy Pi ignores the opt-in and continues to send the original XYZ layout.
+                s.getOutputStream().write(new byte[]{'T','1','I','1'});
                 connection="已连接";
                 final Socket streamSocket = s;
                 DataInputStream in=new DataInputStream(new BufferedInputStream(s.getInputStream(),65536));
@@ -164,12 +166,12 @@ public final class ScanActivity extends Activity {
                     ByteBuffer header=ByteBuffer.wrap(h).order(ByteOrder.LITTLE_ENDIAN);
                     if(header.getInt()!=0x314d3154)throw new IOException("bad map signature");
                     int kind=header.getInt(), n=header.getInt();
-                    if(n<0||kind<1||kind>4||(kind==2&&n>300000)||(kind==3&&n>24000)||((kind==1||kind==4)&&n!=0))throw new IOException("bad map packet");
+                    if(n<0||kind<1||kind>6||(kind==5&&n>1200000)||(kind==2&&n>300000)||(kind==3&&n>24000)||((kind==1||kind==4)&&n!=0))throw new IOException("bad map packet");
                     if(kind==4)continue;
                     if (kind == 1) pastSnapshot = false;
                     if (kind == 2 && n == 0) pastSnapshot = true;
                     final boolean liveIncrement = pastSnapshot;
-                    byte[] body=new byte[n*(kind==2?12:28)];in.readFully(body);
+                    byte[] body=new byte[kind==6 ? 0 : n*(kind==2?12:kind==5?16:28)];in.readFully(body);
                     FloatBuffer data=ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
                     CountDownLatch done=new CountDownLatch(1);
                     map.queueEvent(()->{
@@ -180,9 +182,10 @@ public final class ScanActivity extends Activity {
                                 main.post(() -> grid.resetTrack(""));
                                 points=poses=0;lastPose=0;
                             }
-                            if(kind==2){
+                            if(kind==6) map.setSourceSpacing(n);
+                            if(kind==2 || kind==5){
                                 if (n == 0) map.endSnapshot();
-                                else { map.points(data,n); points+=n; }
+                                else { map.points(data,n,kind==5); points+=n; }
                             }
                             if(kind==3&&n>0){
                                 FloatBuffer gridPoses = data.asReadOnlyBuffer();

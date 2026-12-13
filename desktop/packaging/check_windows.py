@@ -18,6 +18,48 @@ from urllib.parse import quote, urlsplit
 from zipfile import ZipFile
 
 
+def check_native():
+    """Run with the embedded interpreter to catch missing DLLs and ABI conflicts."""
+    from importlib.metadata import version
+
+    import numpy as np
+    import yaml
+    from kiss_icp.config import KISSConfig
+    from kiss_icp.kiss_icp import KissICP
+    from pyoctomap import OcTree
+    from rosbags.rosbag2 import Reader
+    from rosbags.typesys import Stores, get_typestore
+    from scipy.optimize import least_squares
+    from scipy.spatial import cKDTree
+
+    assert yaml.safe_load("ready: true") == {"ready": True}
+    assert Reader and get_typestore(Stores.ROS2_JAZZY)
+    assert least_squares(lambda x: x - 1, [0.0]).success
+    tree = OcTree(0.05)
+    tree.insertPointCloud(
+        np.array([[1.025, 0.025, 0.125]]),
+        np.array([0.025, 0.025, 0.125]),
+        max_range=12.0,
+        lazy_eval=True,
+        discretize=True,
+    )
+    tree.updateInnerOccupancy()
+    occupied = {tree.isNodeOccupied(leaf.current_node) for leaf in tree.begin_leafs()}
+    assert occupied == {True, False}
+
+    config = KISSConfig()
+    config.mapping.voxel_size = 0.4
+    config.registration.max_num_threads = 2
+    solver = KissICP(config)
+    points = np.random.default_rng(1).uniform(-5, 5, size=(500, 3))
+    assert cKDTree(points).query(points[0])[0] == 0
+    for _ in range(2):
+        solver.register_frame(points, np.linspace(0, 1, len(points)))
+    assert np.allclose(solver.last_pose, np.eye(4), atol=1e-4)
+    for name in ("numpy", "scipy", "PyYAML", "pyoctomap", "rosbags", "kiss-icp"):
+        print("OK", name, version(name), flush=True)
+
+
 def request(port, path, body=None, name=""):
     headers = {"X-T100": "1"}
     if name:
@@ -120,7 +162,17 @@ def check_scan(port, source, rebuild):
                 "ray",
             )
             assert rebuilt["sourceName"] == source.name
-            method = "ray"
+            method = "octomap"
+            request(port, session + f"rebuild?lo={lo}&hi={hi}&method={method}", b"")
+            octo = wait(port, session)
+            assert octo["grid_method"] == method
+            assert (octo["origin"], octo["res"]) == (meta["origin"], meta["res"])
+            grid = request(port, session + "grid")
+            assert len(grid) == len(changed) and set(grid) <= {0, 205, 254}
+            assert request(port, session + "points") == points
+            print(
+                "OCTOMAP free", grid.count(254), "occupied", grid.count(0), flush=True
+            )
         else:
             lo, hi = meta["lo"], meta["hi"]
             method = meta["grid_method"]
@@ -140,6 +192,7 @@ def check_scan(port, source, rebuild):
             report = json.loads(result.read("processing.json"))
             assert report["point_cloud"]["removed"] == 3
             assert (report["lo"], report["hi"]) == (lo, hi)
+            assert report["grid_method"] == method
         print("EXPORT", n - 3, "remaining records identical", flush=True)
     finally:
         request(port, session + "close", b"")
@@ -163,9 +216,12 @@ def check_scan(port, source, rebuild):
 
 def main():
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("scans", nargs="+", type=Path)
+    parser.add_argument("scans", nargs="*", type=Path)
     parser.add_argument("--rebuild", action="store_true")
     args = parser.parse_args()
+    check_native()
+    if not args.scans:
+        return
     run(["cmd.exe", "/d", "/c", "Start.cmd --help"], check=True, timeout=20)
     with TemporaryDirectory() as tmp:
         cmd = [

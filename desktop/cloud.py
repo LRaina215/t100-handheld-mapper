@@ -225,7 +225,7 @@ def export(work, meta, cloud, body, lo, hi, method, backend):
     w, h = meta["width"], meta["height"]
     if len(body) != n + w * h or not 0 <= lo < hi <= 300:
         raise ValueError("选区、地图或净高参数不匹配")
-    if method not in ("original", "projection", "ray"):
+    if method not in ("original", "projection", "ray", "octomap"):
         raise ValueError("未知的栅格处理方式")
     bits = np.frombuffer(body, dtype="u1", count=n)
     pixels = body[n:]
@@ -250,13 +250,17 @@ def export(work, meta, cloud, body, lo, hi, method, backend):
             "t0",
             "duration",
             "frames",
+            "acquisition",
+            "recording",
+            "note",
+            "reconstruction",
         ]
         if k in meta
     }
     # Reopening an exported ZIP makes it the new session's original input.
     # Preserve how that map was created unless the user chose a new method.
     info.update(
-        version="1.0.0",
+        version="1.0.1",
         grid_method=meta["sourceGridMethod"] if method == "original" else method,
         backend=meta["sourceBackend"] if backend == "original" else backend,
         lo=lo,

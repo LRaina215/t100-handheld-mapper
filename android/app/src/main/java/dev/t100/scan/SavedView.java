@@ -15,10 +15,12 @@ final class SavedView {
     private static final int MAX_POSES = 200000;
 
     final int pointCount, poseCount;
+    final boolean hasIntensity;
     final FloatBuffer points, poses;
     final String digest;
 
-    private SavedView(int pointCount, int poseCount, byte[] points, byte[] poses, byte[] checksum) {
+    private SavedView(int pointCount, int poseCount, byte[] points, byte[] poses, byte[] checksum, boolean intensity) {
+        this.hasIntensity = intensity;
         this.pointCount = pointCount;
         this.poseCount = poseCount;
         this.points = ByteBuffer.wrap(points).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
@@ -33,16 +35,19 @@ final class SavedView {
 
     static SavedView read(HttpURLConnection connection) throws IOException {
         try {
+            connection.setRequestProperty("X-T100-Preview", "xyzi");
             if (connection.getResponseCode() != 200) throw new IOException("Saved map unavailable");
             try (DataInputStream stream = new DataInputStream(new BufferedInputStream(connection.getInputStream()))) {
                 byte[] header = new byte[44];
                 stream.readFully(header);
                 ByteBuffer layout = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
-                if (layout.getInt() != 0x31533154) throw new IOException("Invalid saved map signature");
+                int signature = layout.getInt();
+                boolean intensity = signature == 0x32533154;
+                if (!intensity && signature != 0x31533154) throw new IOException("Invalid saved map signature");
                 int points = layout.getInt(), poses = layout.getInt();
                 if (points < 0 || points > MAX_POINTS || poses <= 0 || poses > MAX_POSES)
                     throw new IOException("Invalid saved map dimensions");
-                byte[] pointData = new byte[12*points];
+                byte[] pointData = new byte[(intensity ? 16 : 12)*points];
                 byte[] poseData = new byte[28*poses];
                 if (connection.getContentLengthLong() != header.length + pointData.length + poseData.length)
                     throw new IOException("Invalid saved map length");
@@ -54,7 +59,7 @@ final class SavedView {
                 digest.update(pointData);
                 if (!MessageDigest.isEqual(expected, digest.digest(poseData)))
                     throw new IOException("Saved map checksum mismatch");
-                return new SavedView(points, poses, pointData, poseData, expected);
+                return new SavedView(points, poses, pointData, poseData, expected, intensity);
             }
         } catch (NoSuchAlgorithmException e) {
             throw new IOException("SHA-256 unavailable", e);

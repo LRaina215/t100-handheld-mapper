@@ -16,31 +16,24 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PREFIX = "T100-Workbench"
-# Published hashes on python.org and PyPI. The wheels unpack directly into
-# site-packages, including numpy.libs and each distribution's license files.
-SOURCES = (
-    (
-        "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
-        "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964",
-    ),
-    (
-        "https://files.pythonhosted.org/packages/74/e2/494516771374b43060c1b778b371cba53d576abd3aee1275eecd73896e3b/"
-        "numpy-2.5.5-cp314-cp314-win_amd64.whl",
-        "20145b11776d2f7570cd61351b156a51d3a341822282095baa819d87272bc710",
-    ),
-    (
-        "https://files.pythonhosted.org/packages/b4/b5/e5cf6ca786f8a5b9bd91e01fe8f2113300bc5628fcfdd3ca02d271970824/"
-        "pyyaml-6.0.4-cp314-cp314-win_amd64.whl",
-        "1d2f08c122727c86f8303bb1dd45159ca1de1f2d68798e671ec46974e321008e",
-    ),
+LOCK = HERE / "windows-x64.lock"
+PTH = (
+    b"python312.zip\r\n.\r\nLib\\site-packages\r\n..\\desktop\r\n..\\pi\r\n"
+    b"..\\tools\\octomap\r\n..\\tools\\loop\r\n..\\tools\\offline\r\n..\r\n"
 )
-PTH = b"python314.zip\r\n.\r\nLib\\site-packages\r\n..\\desktop\r\n..\r\n"
+VC_DLLS = {"msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
 
 
-def runtime(cache: Path):
+def dependencies(cache: Path):
     cache.mkdir(exist_ok=True, parents=True)
-    for url, digest in SOURCES:
-        path = cache / url.rsplit("/", 1)[1]
+    for line in LOCK.read_text(encoding="ascii").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        digest, url = line.split()
+        _, component, filename = url.rsplit("/", 2)
+        if filename == "LICENSE.txt":
+            filename = f"{component}-{filename}"
+        path = cache / filename
         if not path.exists():
             print("Downloading", path.name, flush=True)
             with urlopen(url, timeout=90) as src:
@@ -50,16 +43,41 @@ def runtime(cache: Path):
             path.write_bytes(data)
         elif sha256(path.read_bytes()).hexdigest() != digest:
             raise ValueError(f"Cached file checksum mismatch for {path}")
-        prefix = "runtime/" if path.suffix == ".zip" else "runtime/Lib/site-packages/"
+        yield path
+
+
+def runtime(cache: Path):
+    yield "runtime/windows-x64.lock", LOCK.read_bytes()
+    for path in dependencies(cache):
+        if path.suffix == ".txt":
+            yield "runtime/licenses/" + path.name, path.read_bytes()
+            continue
         with ZipFile(path) as source:
             for item in source.infolist():
                 if item.is_dir():
                     continue
                 name = item.filename
-                yield (
-                    prefix + name,
-                    PTH if name == "python314._pth" else source.read(item),
-                )
+                if path.suffix == ".zip":
+                    # Use a matching C and C++ runtime for the interpreter,
+                    # KISS-ICP and OctoMap, even on a clean Windows host.
+                    if name in VC_DLLS:
+                        continue
+                    yield (
+                        "runtime/" + name,
+                        PTH if name == "python312._pth" else source.read(item),
+                    )
+                elif path.name.startswith("msvc_runtime-"):
+                    dll = name.rsplit("/", 1)[-1]
+                    if ".data/data/Scripts/" in name and dll in VC_DLLS:
+                        yield "runtime/" + dll, source.read(item)
+                    elif name.endswith("/licenses/LICENSE"):
+                        yield (
+                            "runtime/licenses/msvc-runtime-LICENSE.txt",
+                            source.read(item),
+                        )
+                else:
+                    # Preserve each wheel's native DLL locations and license files.
+                    yield "runtime/Lib/site-packages/" + name, source.read(item)
 
 
 def application():
@@ -67,7 +85,14 @@ def application():
     # test fixtures, cached build products, or machine-specific settings.
     desktop = ROOT / "desktop"
     web = desktop / "web"
-    for name in ("server.py", "scanio.py", "scan_bag.py", "cloud.py"):
+    for name in (
+        "server.py",
+        "scanio.py",
+        "scan_bag.py",
+        "cloud.py",
+        "octo_grid.py",
+        "backends.py",
+    ):
         yield "desktop/" + name, (desktop / name).read_bytes()
     index = (web / "index.html").read_text(encoding="utf-8")
     resources = {
@@ -88,6 +113,10 @@ def application():
         "pi/gravity_frame.py",
         "pi/bag_to_pcd.py",
         "tools/octomap/scan_input.py",
+        "tools/octomap/build_grid.py",
+        "tools/loop/refine.py",
+        "tools/offline/rebuild_map.py",
+        "tools/offline/fast_custom.py",
     ):
         yield name, (ROOT / name).read_bytes()
     for name in ("Start.cmd", "README.txt"):
@@ -109,6 +138,25 @@ def build(cache: Path, output: Path):
                         info, data, compress_type=ZIP_DEFLATED, compresslevel=6
                     )
         with ZipFile(package) as result:
+            names = set(result.namelist())
+            required = {
+                "runtime/python.exe",
+                "runtime/python312._pth",
+                "runtime/LICENSE.txt",
+                "runtime/licenses/octomap-LICENSE.txt",
+                "runtime/licenses/dynamicEDT3D-LICENSE.txt",
+                "runtime/licenses/msvc-runtime-LICENSE.txt",
+                *("runtime/" + name for name in VC_DLLS),
+                *(
+                    "runtime/Lib/site-packages/pyoctomap/lib/" + name
+                    for name in ("octomap.dll", "octomath.dll", "dynamicedt3d.dll")
+                ),
+                "runtime/Lib/site-packages/pyoctomap/octree.cp312-win_amd64.pyd",
+                "runtime/Lib/site-packages/kiss_icp/pybind/kiss_icp_pybind.cp312-win_amd64.pyd",
+            }
+            missing = {f"{PREFIX}/{name}" for name in required} - names
+            if missing:
+                raise ValueError(f"Incomplete runtime: {sorted(missing)}")
             corrupt = result.testzip()
             if corrupt:
                 raise ValueError(f"Bad archive member {corrupt}")

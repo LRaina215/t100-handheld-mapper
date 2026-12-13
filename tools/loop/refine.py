@@ -61,7 +61,7 @@ def frames(bag, level, indices, selected=None):
         yield i, points
 
 
-def suggestions(t, path, positions):
+def candidate_pairs(t, path, positions):
     candidates = []
     for j in range(0, len(t), 10):
         near = np.flatnonzero((path[j] - path[:j] > 8) & (t[j] - t[:j] > 15))
@@ -74,10 +74,16 @@ def suggestions(t, path, positions):
     for distance, i, j in sorted(candidates):
         if all(abs(t[i] - t[a]) > 4 or abs(t[j] - t[b]) > 4 for a, b in kept):
             kept.append((i, j))
-            print(f'  --pair {t[i]:.2f} {t[j]:.2f}    两次经过的位置相距 {distance:.2f} m')
+            yield i, j, distance
         if len(kept) == 8:
             break
-    if not kept:
+
+
+def suggestions(t, path, positions):
+    options = list(candidate_pairs(t, path, positions))
+    for i, j, distance in options:
+        print(f'  --pair {t[i]:.2f} {t[j]:.2f}    两次经过的位置相距 {distance:.2f} m')
+    if not options:
         print('未发现相邻的往返点。已知同一地点的两个时间仍可用 --pair 指定。')
 
 
@@ -127,14 +133,14 @@ def align(target, source):
     return move, yaw, float(overlap), float(np.median(forward[forward < .18]))
 
 
-def measure_pairs(bag, level, index, time, positions, pairs):
+def measure_pairs(bag, level, index, time, positions, pairs, *, read_frames=frames):
     nodes = sorted(set(i for pair in pairs for i in pair))
     windows = defaultdict(list)
     parts = {k: [[], []] for k in nodes}
     for k in nodes:
         for i in np.flatnonzero(np.abs(time - time[k]) <= .55):
             windows[i].append(k)
-    for i, cloud in frames(bag, level, index, windows):
+    for i, cloud in read_frames(bag, level, index, windows):
         for k in windows[i]:
             xyz = cloud[::2, :3]
             xyz = xyz[np.linalg.norm(xyz - positions[k], axis=1) <= 18.]
@@ -195,7 +201,10 @@ def graph(time, path, positions, loops):
         angular = shifts[end, 3] - angle - angles
         return (np.column_stack((linear, 2 * angular)) * weights[:, None]).ravel()
 
+    # Long chains need a well-resolved sparse step. LSMR's default inner
+    # tolerance can stall the outer optimizer far from the joint solution.
     result = least_squares(residual, np.zeros(4*(len(p)-1)), jac_sparsity=sparsity.tocsr(),
+                           tr_options={'atol': 1e-10, 'btol': 1e-10, 'maxiter': 2500},
                            loss='soft_l1', f_scale=.08, max_nfev=100)
     if not result.success or not np.isfinite(result.x).all():
         raise ValueError(f'位姿图没有收敛：{result.message}')
@@ -255,8 +264,10 @@ def rebuild(folder, source, scan, level, index, stamps, positions, rotation, shi
 
 def run(args, folder, out):
     scan = json.loads((folder / 'scan.json').read_text(encoding='utf-8'))
-    if scan.get('source') != 'live' or not (folder / 'bag/metadata.yaml').is_file():
-        raise ValueError('请输入 Pi 的完整实扫 ZIP，包含 bag/、scan.json 和调平信息')
+    source = str(scan.get('source') or '')
+    if ((source not in ('live', 'offline') and not source.startswith('external-'))
+            or not scan.get('id') or not (folder / 'bag/metadata.yaml').is_file()):
+        raise ValueError('请输入 Pi 的完整扫描 ZIP，包含 bag/、scan.json 和调平信息')
     level = map_frame(scan.get('map_preview', {}))
     stamps, pos, rot = trajectory(folder / 'bag', level)
     t = (stamps - stamps[0]) * 1e-9

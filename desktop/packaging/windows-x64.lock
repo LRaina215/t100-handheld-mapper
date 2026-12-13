@@ -1,0 +1,35 @@
+# CPython embeddable distribution (python.org Sigstore SHA-256).
+4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3  https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip
+# CPython 3.12 Windows x86-64 wheels and their dependencies (PyPI SHA-256).
+89f70d1a37bb64164cdb09d02dd82d6b1400e1310be2995b4ed5a9f23efe2222  https://files.pythonhosted.org/packages/98/33/be9ef68901200813fc174a06758b4ae48ca4eb58fa783280dd879d5fd048/msvc_runtime-14.51.36231-cp312-cp312-win_amd64.whl
+6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6  https://files.pythonhosted.org/packages/5e/b1/9530d6bee606979d54501adcc767d958a38929827f11a524b0d93429d2ad/annotated_doc-0.0.7-py3-none-any.whl
+f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0  https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl
+c145762714b42b352a746c2677c2dc2efb627990ca1c30218bc049ed0cbb8775  https://files.pythonhosted.org/packages/e3/78/cdddebd34b9cbe66466dad0f657f09d5d836f5ffc1cfb622b1dc6930cfa5/apsw-3.54.1.0-cp312-cp312-win_amd64.whl
+5deb0144ceaa8f37cfbe3a41dafe421473ab2c99a48f72ffe5ec94bb7bcdfd38  https://files.pythonhosted.org/packages/55/ed/81919fd71b06a77d72fb617d74e8ba03e46ab4d2a451d420849680c7f009/backports_zstd-1.9.0-cp312-cp312-win_amd64.whl
+4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6  https://files.pythonhosted.org/packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl
+b3c57195d31f375650ec4e0bb8a8f3ea4d9c6ec6296e8eb3fbbf1cf82d5f2809  https://files.pythonhosted.org/packages/8e/34/d853cb135ed47455f76f4a8b0812070a95de9df246776267b717f891b383/kiss_icp-1.3.0-cp312-cp312-win_amd64.whl
+713a777de88a73425cf08eb11f742cd2c98628e79a8673d6a52e3c5f0c116f33  https://files.pythonhosted.org/packages/a5/0b/a54cd7406995ab097fceb907c7eb13a6ddd49e0b231e448f1a81a50af65c/lz4-4.4.5-cp312-cp312-win_amd64.whl
+7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa  https://files.pythonhosted.org/packages/c9/31/5f0ac2f1a1c67423c995c731a11cd4ad05d081a2be969d74f868bdb9cc70/markdown_it_py-4.3.0-py3-none-any.whl
+84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8  https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl
+4732914fb471f56b5cce04d7bae6f164a592c7712e1c85f9ef585e197299521c  https://files.pythonhosted.org/packages/ef/82/7a9d0550484a62c6da82858ee9419f3dd1ccc9aa1c26a1e43da3ecd20b0d/natsort-8.4.0-py3-none-any.whl
+08beddf13648eb95f8d867350f6a018a4be2e5ad54c8d8caed89ebca558b2818  https://files.pythonhosted.org/packages/16/2e/86f24451c2d530c88daf997cb8d6ac622c1d40d19f5a031ed68a4b73a374/numpy-1.26.4-cp312-cp312-win_amd64.whl
+653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc  https://files.pythonhosted.org/packages/8a/8c/824a686c4ba815ddb0722f9e66272088bccd4e1ae1d2f7015375e4a4fc7f/pydantic-2.14.4-py3-none-any.whl
+baa107902f8e38011a5f79836d905eb6bfaac1d4b0bd09fc86509b711d0b09c8  https://files.pythonhosted.org/packages/65/9d/666343e8bf3c1540f82e3a7bd1d3a844746e6827889c9b0a68561795e933/pydantic_core-2.50.5-cp312-cp312-win_amd64.whl
+4847e7bee4579e8cc3c74beb22e462807270811e6aaadb4d07271a481e9daa75  https://files.pythonhosted.org/packages/d3/35/b4540541f66c9bd9508e44e1147af2032a43bed1f279a696c22dfa4e0e4e/pydantic_settings-2.16.4-py3-none-any.whl
+2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9  https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl
+68ca1b0276e86ffeabe3a76497ebf5b9be556980a3552c62247c5ac4f9ba1f19  https://files.pythonhosted.org/packages/5b/f7/6c4f056aeccc4aa95b8d0a1b3f470a0d27ed989bc127afbb723112a812fc/pyoctomap-2.0.0-cp312-cp312-win_amd64.whl
+e65f6e3f7b1fdf1a9e23f82434334a1ae84f14223eee835190cd2e841f8172ec  https://files.pythonhosted.org/packages/49/b3/d8482e8cacc8ea15a356efea13d22ce1c5914a9ee36622ba250523240bf2/pyquaternion-0.9.9-py3-none-any.whl
+42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc  https://files.pythonhosted.org/packages/60/d1/38f3a3405989a89ac18390803e70c6ad7c7760da4f9b83cbeca0c44a0c72/python_dotenv-1.2.4-py3-none-any.whl
+131d11bd9b60d705a6388366d77ed67850995a4d2be85fe149785a257c17e531  https://files.pythonhosted.org/packages/a3/95/307a6ceafbad9a08300743d19329c31726224e583e05c4fe5358522ba283/pyyaml-6.0.4-cp312-cp312-win_amd64.whl
+33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb  https://files.pythonhosted.org/packages/82/3b/64d4899d73f91ba49a8c18a8ff3f0ea8f1c1d75481760df8c68ef5235bf5/rich-15.0.0-py3-none-any.whl
+16963a7ebac412e6484a28a3aff166522eae3e6d1b79c32dd7319a43a35b637c  https://files.pythonhosted.org/packages/ed/b0/c1a0dde30ec73f3db4fc9cafc0dc6f4c383e282c5123b70d79350950f9fb/rosbags-0.11.11-py3-none-any.whl
+27592957fedf6e0b62f281e96effd28043345e0e66001f97683aa9a40c667c93  https://files.pythonhosted.org/packages/b8/0c/51f6841f1d84f404f92463fc2b1ba0da357ca1e3db6b7fbda26956c3b82a/ruamel_yaml-0.19.1-py3-none-any.whl
+52092bc0472cfd17df49ff17e70624345efece4e1a12b23783a1ac59a1b728ed  https://files.pythonhosted.org/packages/e6/eb/3bf6ea8ab7f1503dca3a10df2e4b9c3f6b3316df07f6c0ded94b281c7101/scipy-1.15.3-cp312-cp312-win_amd64.whl
+7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686  https://files.pythonhosted.org/packages/e0/f9/0595336914c5619e5f28a1fb793285925a8cd4b432c9da0a987836c7f822/shellingham-1.5.4-py2.py3-none-any.whl
+c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73  https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl
+1fd37275046faecc86caa2e0e313978c10db71533fc0fe1a48f4e03a60efc23c  https://files.pythonhosted.org/packages/d9/43/a3e7ce867dc4fa852f4223ada99d29bc9ba5faf32496b63ec587cd10a0d7/typer-0.29.3-py3-none-any.whl
+481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8  https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl
+bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39  https://files.pythonhosted.org/packages/de/0c/ea2544850a7c135e15033a5c7a8e7211136184b7ae63e2239d557c2b3019/typing_inspection-0.4.5-py3-none-any.whl
+# PyOctoMap v2.0.0 bundles native libraries from its src/octomap submodule.
+8a9ce1eadc1dd0fc4ee57a6016cb40eddc7003d2da824c58d55463f2b9ceb4ca  https://raw.githubusercontent.com/OctoMap/octomap/f1370e911f981bdb06934056a4e35ea8d4e926d5/octomap/LICENSE.txt
+02286ce12570518b174ae6441056d1587994b2861cf27354ac56a8d5f940d8c3  https://raw.githubusercontent.com/OctoMap/octomap/f1370e911f981bdb06934056a4e35ea8d4e926d5/dynamicEDT3D/LICENSE.txt

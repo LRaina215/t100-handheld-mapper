@@ -3,6 +3,7 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import re
 import secrets
@@ -37,6 +38,17 @@ sessions = {}
 registry = threading.Lock()
 
 
+def load_backends():
+    try:
+        if __package__:
+            from . import backends
+        else:
+            import backends
+        return backends
+    except (ImportError, OSError) as exc:
+        raise ValueError("请完整解压工作台，或安装 desktop/requirements.txt 中的三维重建依赖") from exc
+
+
 class Scan:
     def __init__(self):
         self.files = tempfile.TemporaryDirectory(prefix="t100-map-")
@@ -61,12 +73,25 @@ class Scan:
         source.unlink()
         self.meta = meta
 
-    def rebuild(self, lo, hi):
+    def rebuild(self, lo, hi, method):
         # The disk report uses the private upload filename. Keep the user's
         # display name and ID when publishing the newly built grid to /info.
-        updated = scanio.rebuild(self.work, lo, hi, self.progress)
+        updated = scanio.rebuild(self.work, lo, hi, self.progress, method)
         updated.update(id=self.meta["id"], sourceName=self.filename)
         self.meta = updated
+
+    def reconstruct(self, source, method, pairs):
+        # Process into a new session. The current map and every edit remain
+        # available until the client has received all replacement data.
+        target = self.work.parent / "reconstructed"
+        target.mkdir()
+        with source.lock:
+            if source.closed:
+                raise ValueError("原始扫描已关闭")
+            result = load_backends().run(source.work, target, method, pairs, self.progress)
+        self.load(result)
+        self.meta["sourceBackend"] = method
+        scanio._save(self.work, self.meta)
 
     def start(self, fn, *args):
         if not self.lock.acquire(blocking=False):
@@ -203,8 +228,32 @@ class Handler(BaseHTTPRequestHandler):
         params = {k: v[0] for k, v in parse_qs(url.query).items()}
         lo = int(params.get("lo", scan.meta["lo"]))
         hi = int(params.get("hi", scan.meta["hi"]))
+        if action in ("candidates", "reconstruct") and not scan.meta.get("can_rebuild"):
+            raise ValueError("三维重建需要完整的原始扫描包")
+        if not post and action == "candidates":
+            with scan.lock:
+                return self.reply({"pairs": load_backends().candidates(work)})
+        if post and action == "reconstruct":
+            method = params.get("method")
+            if method not in ("loop", "kiss") or not 0 < length <= 16384:
+                raise ValueError("请检查三维重建参数")
+            pairs = json.loads(self.rfile.read(length))
+            if not isinstance(pairs, list) or (method == "loop" and not pairs):
+                raise ValueError("请指定至少一对重访时间")
+            for pair in pairs:
+                if not (isinstance(pair, list) and len(pair) == 2
+                        and all(type(t) in (int, float) and math.isfinite(t) for t in pair)
+                        and pair[0] >= 0 and pair[1] - pair[0] > 2
+                        and pair[1] <= scan.meta["duration"] + .006):
+                    raise ValueError("重访时间需在扫描时长内，相隔大于 2 秒")
+            child = Scan()
+            child.filename = scan.filename
+            with registry:
+                sessions[child.key] = child
+            child.start(child.reconstruct, scan, method, pairs)
+            return self.reply({"id": child.key})
         if post and action == "rebuild":
-            scan.start(scan.rebuild, lo, hi)
+            scan.start(scan.rebuild, lo, hi, params.get("method", "ray"))
             return self.reply({"id": scan.key})
         if post and action == "fusion":
             if not scan.meta["can_rebuild"]:

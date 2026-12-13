@@ -32,9 +32,17 @@ final class ScanHud extends FrameLayout {
     private final SceneScale scale;
     private final View statusDot;
     private final TextView[] modes = new TextView[4];
-    private final String[] colorNames = {"高度","远近","素色"};
+    private final String[] colorNames = {"高度","远近","素色","反射强度"};
+    private final float[] arrowWidths = {1.45f,2.35f,3.05f};
+    private final TextView[] arrowOptions = new TextView[3];
+    private final TextView[] densities = new TextView[2];
+    private final TextView gridClock, sourceNote;
+    private final LinearLayout gridLegend;
+    private boolean dense, hasIntensity;
+    private int arrowSize, sourceSpacing;
+    private String gridScale = "";
     private final int[][] colors = {{0xff315c8f,0xff30a6eb,0xff42e8c2,0xffffdb7d},
-            {0xff305e82,0xff68adae,0xffa8ffef},{0xff47647a,0xffa6ccd9}};
+            {0xff305e82,0xff68adae,0xffa8ffef},{0xff47647a,0xffa6ccd9},{0xff40548a,0xffa380e6,0xffffc273}};
     private final TextView palette, gridHint, keyTitle, low, high, fresh;
     private final TextView[] options = new TextView[colorNames.length];
     private final LinearLayout toolBar, library, legend, picker;
@@ -143,6 +151,28 @@ final class ScanHud extends FrameLayout {
         LayoutParams legendPos=new LayoutParams(d(compact?80:102),d(44),Gravity.LEFT|Gravity.BOTTOM);
         legendPos.setMargins(d(11),0,0,d(12));viewport.addView(legend,legendPos);
 
+        gridLegend = row();
+        gridLegend.setBackground(surface(PANEL,0,7));
+        gridLegend.setPadding(d(8),0,d(4),0);
+        String[] cellNames = {"占据","空闲","未知"};
+        int[] cellColors = {GridPreview.OBSTACLE,GridPreview.FREE,GridPreview.DARK};
+        for (int i=0; i<cellNames.length; i++) {
+            View chip = new View(host);
+            chip.setBackground(surface(cellColors[i],0x7780a7b5,2));
+            gridLegend.addView(chip, new LinearLayout.LayoutParams(d(10),d(10)));
+            TextView name = label(cellNames[i],11,WHITE);
+            name.setPadding(d(4),0,d(7),0);
+            gridLegend.addView(name);
+        }
+        LayoutParams gridKey = new LayoutParams(-2,d(29),Gravity.LEFT|Gravity.BOTTOM);
+        gridKey.setMargins(d(12),0,0,d(14)); viewport.addView(gridLegend,gridKey);
+        gridClock = label("",12,WHITE);
+        gridClock.setPadding(d(9),0,d(9),0);
+        gridClock.setBackground(surface(PANEL,0,7));
+        LayoutParams gridTime = new LayoutParams(-2,d(32),Gravity.TOP|Gravity.RIGHT);
+        gridTime.setMargins(0,d(10),d(10),0); viewport.addView(gridClock,gridTime);
+        gridLegend.setVisibility(GONE); gridClock.setVisibility(GONE);
+
         center = new LinearLayout(host);
         center.setOrientation(LinearLayout.VERTICAL); center.setGravity(Gravity.CENTER);
         center.setPadding(d(16),d(6),d(16),d(10));
@@ -205,22 +235,50 @@ final class ScanHud extends FrameLayout {
         picker = new LinearLayout(host);picker.setOrientation(LinearLayout.VERTICAL);
         picker.setBackground(surface(PANEL,EDGE,13));picker.setPadding(d(8),d(6),d(8),d(6));
         LinearLayout shades = row();
-        for(int i=0;i<options.length;i++){
-            final int k=i;
-            TextView choice=options[i]=button(colorNames[i]);
+        for(int k:new int[]{0,1,3,2}){
+            TextView choice=options[k]=button(colorNames[k]);
             choice.setOnClickListener(v->{colorIndex=k;applyColors();closePicker();});
+            GradientDrawable sample = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,colors[k]);
+            sample.setCornerRadius(d(2));
+            sample.setBounds(0,0,d(16),d(7));
+            choice.setCompoundDrawables(sample,null,null,null);choice.setCompoundDrawablePadding(d(4));
             shades.addView(choice,slot());
         }
         picker.addView(shades);
         fresh=button("");fresh.setOnClickListener(v->{showFresh=!showFresh;applyColors();});
-        picker.addView(fresh,new LinearLayout.LayoutParams(-1,d(40)));
+        LinearLayout distances = row();
+        distances.addView(label("预览间距",12,MUTED),new LinearLayout.LayoutParams(d(70),d(38)));
+        for(int i=0; i<2; i++) {
+            final int option=i;
+            TextView spacing=densities[i]=button(i==0?"5 cm":"10 cm");
+            distances.addView(spacing,new LinearLayout.LayoutParams(0,d(34),1));
+            spacing.setOnClickListener(v -> {dense=option==0;applyColors();});
+        }
+        picker.addView(distances,new LinearLayout.LayoutParams(-1,d(43)));
+        LinearLayout sizes = row();
+        sizes.addView(label("箭头大小",12,MUTED),new LinearLayout.LayoutParams(d(70),d(38)));
+        for(int i=0; i<3; i++){
+            final int option=i;
+            TextView size=arrowOptions[i]=button(new String[]{"小","中","大"}[i]);
+            sizes.addView(size,new LinearLayout.LayoutParams(0,d(34),1));
+            size.setOnClickListener(v -> {arrowSize=option;applyColors();});
+        }
+        picker.addView(sizes,new LinearLayout.LayoutParams(-1,d(43)));
+        LinearLayout footer=row();
+        footer.addView(fresh,new LinearLayout.LayoutParams(0,d(39),1));
+        TextView reset=button("复位视角");
+        reset.setOnClickListener(v -> {map.resetView();closePicker();});
+        footer.addView(reset,new LinearLayout.LayoutParams(0,d(39),1));picker.addView(footer,new LinearLayout.LayoutParams(-1,d(39)));
+        sourceNote=label("",11,MUTED); picker.addView(sourceNote);
         LayoutParams popup=new LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
-        popup.bottomMargin=d(64);popup.leftMargin=d(75);
+        popup.bottomMargin=d(64);popup.leftMargin=d(compact?20:55);
         viewport.addView(picker,popup);closePicker();
         dismiss.setOnClickListener(v->closePicker());
         palette.setOnClickListener(v->{picker.setVisibility(VISIBLE);dismiss.setVisibility(VISIBLE);});
         showFresh=host.getPreferences(0).getBoolean("highlightNew",true);
         colorIndex=host.getPreferences(0).getInt("palette",0);
+        dense=host.getPreferences(0).getBoolean("dense",true);
+        arrowSize=host.getPreferences(0).getInt("arrowSize",1);
         applyColors();
         viewport.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
             int width=Math.max(d(100),Math.min(d(173),(r-l)/5));
@@ -247,20 +305,41 @@ final class ScanHud extends FrameLayout {
         roof.setSelected(hideRoof);
     }
     private void applyColors(){
-        host.getPreferences(0).edit().putBoolean("highlightNew",showFresh).putInt("palette",colorIndex).apply();
-        map.setColors(colorIndex,showFresh);
-        palette.setText(colorNames[colorIndex]);
-        palette.setContentDescription("点云着色，当前"+colorNames[colorIndex]);
-        for(int i=0;i<options.length;i++){
-            options[i].setTextColor(i==colorIndex?BG:WHITE);
-            options[i].setBackground(i==colorIndex?surface(MINT,0,8):null);
+        host.getPreferences(0).edit().putBoolean("highlightNew",showFresh).putInt("palette",colorIndex)
+                .putInt("arrowSize",arrowSize).putBoolean("dense",dense).apply();
+        map.setColors(colorIndex,showFresh,dense,arrowWidths[arrowSize]);
+        updateLabels();
+    }
+    private void highlight(TextView b, boolean active){
+        b.setTextColor(active?BG:WHITE);
+        b.setBackground(active?surface(MINT,0,8):null);
+    }
+    private void updateLabels(){
+        hasIntensity=map.hasIntensity();
+        sourceSpacing=map.sourceSpacing();
+        boolean unavailable=colorIndex==3 && !hasIntensity;
+        int index=unavailable?0:colorIndex;
+        palette.setText(colorNames[index]);
+        palette.setContentDescription("点云着色，当前"+colorNames[index]);
+        for(int i=0;i<options.length;i++) highlight(options[i],i==index);
+        options[3].setEnabled(hasIntensity);
+        options[3].setAlpha(hasIntensity?1:.5f);
+        for(int i=0;i<arrowOptions.length;i++) highlight(arrowOptions[i],i==arrowSize);
+        for(int i=0;i<densities.length;i++) {
+            boolean possible=sourceSpacing<=(i==0?5:10);
+            densities[i].setEnabled(possible);
+            densities[i].setAlpha(possible?1:.5f);
+            highlight(densities[i],possible && (i==0)==(dense && sourceSpacing<=5));
         }
-        fresh.setText(showFresh?"突出新增观测　开":"突出新增观测　关");
+        String note=hasIntensity?"":"当前点云未提供强度";
+        if(sourceSpacing>5) note+=(note.isEmpty()?"":"　")+"源预览 "+sourceSpacing+" cm";
+        sourceNote.setVisibility(note.isEmpty()?GONE:VISIBLE);sourceNote.setText(note);
+        fresh.setText("新增高亮　"+(showFresh?"开":"关"));
         fresh.setTextColor(showFresh?AMBER:MUTED);
-        keyTitle.setText(colorNames[colorIndex]);
-        low.setText(colorIndex==0?"地面":colorIndex==1?"远":"暗");
-        high.setText(colorIndex==0?"2.5 m":colorIndex==1?"近":"亮");
-        GradientDrawable shade=new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,colors[colorIndex]);
+        keyTitle.setText(colorNames[index]);
+        low.setText(new String[]{"地面","远","暗","弱"}[index]);
+        high.setText(new String[]{"2.5 m","近","亮","强"}[index]);
+        GradientDrawable shade=new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,colors[index]);
         shade.setCornerRadius(d(2));swatchBar.setBackground(shade);
     }
     private int d(float dp){return Math.round(dp*getResources().getDisplayMetrics().density);}
@@ -302,6 +381,7 @@ final class ScanHud extends FrameLayout {
         gridPanel.setContentDescription(value?null:"放大二维小地图");
         gridPanel.setLayoutParams(value?new LayoutParams(-1,-1):mini);gridName.setVisibility(value?GONE:VISIBLE);gridHint.setVisibility(value?GONE:VISIBLE);
         frontier.setVisibility(value?VISIBLE:GONE);fit.setVisibility(value?VISIBLE:GONE);back.setVisibility(value?VISIBLE:GONE);
+        gridLegend.setVisibility(value?VISIBLE:GONE);gridClock.setVisibility(value?VISIBLE:GONE);
         setControlVisibility();
     }
     private void setControlVisibility(){
@@ -315,6 +395,7 @@ final class ScanHud extends FrameLayout {
         action.setVisibility(expanded&&!busy?GONE:VISIBLE);
     }
     void showGrid(GridPreview.Frame frame){
+        gridScale=frame.geometry==null?"":Math.round(frame.geometry.resolution*100)+" cm / 格";
         grid.setFrame(frame);hasGrid=true;gridPanel.setVisibility(VISIBLE);
         gridName.setText(frame.geometry==null?"二维通行图　↗":"二维通行图　"+Math.round(frame.geometry.resolution*100)+" cm　↗");
         setFrontiers();
@@ -331,8 +412,11 @@ final class ScanHud extends FrameLayout {
                 && "live".equals(sample.optString("source"))) movementPending = true;
         if (!"recording".equals(stage)) {movementPending = false; moveCueUntil = 0;}
         phase=stage;
+        String oldId=info.optString("id");
         info=sample==null?new JSONObject():sample;transfer=message;
-        elapsed=info.optInt("elapsed");duration=info.optInt("replay_duration_s");
+        duration=info.optInt("replay_duration_s");
+        elapsed=info.optInt("elapsed",oldId.equals(info.optString("id"))?elapsed:0);
+        if("ready".equals(stage) && elapsed==0 && duration>0) elapsed=duration;
         receivedAt=SystemClock.elapsedRealtime();
         warning="offline".equals(stage)||"failed".equals(stage);
         boolean busy="recording".equals(stage)||"starting".equals(stage);
@@ -352,6 +436,7 @@ final class ScanHud extends FrameLayout {
 
     void render(String link,String saved,String requested,boolean syncFailed,int points,int poses,long lastPose){
         select(map.camera());
+        if (sourceSpacing!=map.sourceSpacing() || hasIntensity!=map.hasIntensity()) updateLabels();
         long now=SystemClock.elapsedRealtime();
         boolean live="live".equals(info.optString("source")),run="recording".equals(phase);
         boolean starting="starting".equals(phase),saving="saving".equals(phase),ready="ready".equals(phase);
@@ -392,7 +477,11 @@ final class ScanHud extends FrameLayout {
             hint=transfer.startsWith("手机已保存 ")?"录包已存到手机":transfer;
         if(expanded){title="二维通行图";hint="";headline="";}
         String elapsedText="";
-        if(expanded&&showFrontiers) elapsedText=grid.frontierHint();
+        if(expanded) {
+            if (showFrontiers) elapsedText=grid.frontierHint();
+            int sec=elapsed+(run?(int)Math.min(2,(now-receivedAt)/1000):0);
+            gridClock.setText((sec>0 || run?time(sec)+"　":"")+gridScale);
+        }
         if(run&&!expanded){
             int sec=elapsed+(int)Math.min(2,(now-receivedAt)/1000);
             elapsedText=duration>0? time(Math.min(duration,sec))+" / "+time(duration):time(sec);

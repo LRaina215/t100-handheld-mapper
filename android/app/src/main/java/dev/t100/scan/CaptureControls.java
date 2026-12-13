@@ -57,6 +57,7 @@ final class CaptureControls {
     private boolean loadingView, loadingReplays, loadingHistory, choosingRecordings;
     private boolean visible, busy, downloading, commandPending;
     private final Runnable refresh = this::poll;
+    private final Runnable gridRefresh = this::refreshGrid;
     private String gridTarget = "";
     private long nextGridRead;
     private boolean gridLoading;
@@ -121,7 +122,7 @@ final class CaptureControls {
     }
 
     void resume() { visible = true; poll(); }
-    void pause() { visible = false; main.removeCallbacks(refresh); }
+    void pause() { visible = false; main.removeCallbacks(refresh); main.removeCallbacks(gridRefresh); }
     void destroy() { commands.shutdown(); transfers.shutdown(); views.shutdown(); }
 
     private void poll() {
@@ -247,6 +248,7 @@ final class CaptureControls {
     }
 
     void refreshGrid() {
+        main.removeCallbacks(gridRefresh);
         boolean savedReplay = source.startsWith("saved-");
         String id = "live".equals(source) || savedReplay || source.startsWith("external-") ? sessionId : "";
         String target = id.isEmpty() ? "" : source + "/" + id;
@@ -271,7 +273,13 @@ final class CaptureControls {
             return;
         }
         boolean finished = "ready".equals(state);
-        if (gridLoading || views.isShutdown() || SystemClock.elapsedRealtime() < nextGridRead) return;
+        if (gridLoading || views.isShutdown()) return;
+        long delay = nextGridRead - SystemClock.elapsedRealtime();
+        if (delay > 0) {
+            if (!finished) main.postDelayed(gridRefresh, delay);
+            return;
+        }
+        long nextLive = SystemClock.elapsedRealtime() + 500;
         gridLoading = true;
         views.execute(() -> {
             GridPreview.Frame frame = null;
@@ -324,7 +332,8 @@ final class CaptureControls {
                     }
                     context.setGridStatus(info);
                 }
-                nextGridRead = SystemClock.elapsedRealtime() + (finished ? 10000 : 1000);
+                nextGridRead = finished ? SystemClock.elapsedRealtime() + 10000 : nextLive;
+                if (!finished) main.postDelayed(gridRefresh, Math.max(50, nextLive - SystemClock.elapsedRealtime()));
             });
         });
     }

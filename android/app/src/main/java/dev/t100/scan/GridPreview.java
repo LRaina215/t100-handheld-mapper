@@ -19,7 +19,7 @@ import java.util.List;
 
 /** Draw the Pi's trinary occupancy grid with crisp cells, fit-to-view, pinch and pan. */
 final class GridPreview extends View {
-    private static final int DARK = 0xff0b1921, FREE = 0xff365a64, OBSTACLE = 0xffd1e5de;
+    static final int DARK = 0xff0b1921, FREE = 0xff365a64, OBSTACLE = 0xffd1e5de;
     private static final int RECENT_POSES = 256;
     private static final long RECENT_MS = 10_000;
     static final class Frame {
@@ -28,13 +28,15 @@ final class GridPreview extends View {
         final List<float[]> openings;
         final Path[] contours;
         final int free, occupied;
+        final RectF observed;
 
-        Frame(Bitmap image, GridGeometry geometry, List<float[]> openings, int free, int occupied) {
+        Frame(Bitmap image, GridGeometry geometry, List<float[]> openings, int free, int occupied, RectF observed) {
             this.image = image;
             this.geometry = geometry;
             this.openings = openings;
             this.free = free;
             this.occupied = occupied;
+            this.observed = observed;
             contours = new Path[openings.size()];
             for (int i = 0; i < contours.length; i++) {
                 float[] xy = openings.get(i);
@@ -115,19 +117,31 @@ final class GridPreview extends View {
         int[] pixels = new int[width*height];
         source.getPixels(pixels, 0, width, 0, 0, width, height);
         byte[] cells = geometry == null ? null : new byte[pixels.length];
-        int free = 0, occupied = 0;
+        int free = 0, occupied = 0, left = width, right = 0, top = height, bottom = 0;
         for (int i = 0; i < pixels.length; i++) {
             int gray = pixels[i] & 255; // RGB_565 can round 205/254 slightly.
             byte cell = gray > 235 ? GridFrontiers.FREE : gray < 64 ? GridFrontiers.WALL : GridFrontiers.UNKNOWN;
             if (cells != null) cells[i] = cell;
             if (cell == GridFrontiers.FREE) free++;
             else if (cell == GridFrontiers.WALL) occupied++;
+            if (cell != GridFrontiers.UNKNOWN) {
+                int x = i % width, y = i / width;
+                left = Math.min(left, x); right = Math.max(right, x+1);
+                top = Math.min(top, y); bottom = Math.max(bottom, y+1);
+            }
             pixels[i] = cell == GridFrontiers.FREE ? FREE : cell == GridFrontiers.WALL ? OBSTACLE : DARK;
         }
         Bitmap screen = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
         List<float[]> openings = cells == null ? Collections.emptyList() :
                 GridFrontiers.find(cells, width, height, geometry.resolution);
-        return new Frame(screen, geometry, openings, free, occupied);
+        RectF observed = new RectF(0,0,width,height);
+        if (geometry != null && free + occupied > 0) {
+            float ppm = (float)(1 / geometry.resolution);
+            float dx = Math.max(1.5f*ppm, (10*ppm - (right-left))/2);
+            float dy = Math.max(1.5f*ppm, (9*ppm - (bottom-top))/2);
+            observed.set(left-dx, top-dy, right+dx, bottom+dy);
+        }
+        return new Frame(screen, geometry, openings, free, occupied, observed);
     }
 
     void setFrame(Frame value) {
@@ -231,6 +245,14 @@ final class GridPreview extends View {
         offsetX = Math.max(-maxX, Math.min(maxX, offsetX));
         offsetY = Math.max(-maxY, Math.min(maxY, offsetY));
         float left = (getWidth() - w) / 2 + offsetX, top = (getHeight() - h) / 2 + offsetY;
+        if (!expanded) {
+            // Fit the observed part of the map as the Pi's unknown canvas expands.
+            RectF area = frame.observed;
+            scale = Math.min(getWidth()/area.width(),getHeight()/area.height());
+            left = getWidth()*.5f - scale*area.centerX();
+            top = getHeight()*.5f - scale*area.centerY();
+            w = scale * bitmap.getWidth(); h = scale * bitmap.getHeight();
+        }
         bounds.set(left, top, left + w, top + h);
         canvas.drawBitmap(bitmap, null, bounds, paint);
         int save = canvas.save();

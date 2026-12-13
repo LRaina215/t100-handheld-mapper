@@ -4,12 +4,24 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
-/** Run with java -ea dev.t100.scan.PreviewTest after compiling alongside TravelHeading and GridFrontiers. */
+/** Run with java -ea dev.t100.scan.PreviewTest after compiling alongside TravelHeading, PreviewVoxels and GridFrontiers. */
 public final class PreviewTest {
     public static void main(String[] args) {
         travel();
         openings();
         hints();
+        displayDensity();
+    }
+
+    private static void displayDensity() {
+        PreviewVoxels level = new PreviewVoxels();
+        assert level.first(.01f, 0, 0);
+        assert !level.first(.06f, 0, 0);
+        assert level.first(-.01f, 0, 0);
+        for (int i=1; i<=100000; i++) assert level.first(i, i+1, -i);
+        for (int i=1; i<=100000; i++) assert !level.first(i, i+1, -i);
+        level.reset();
+        assert level.first(.01f, 0, 0);
     }
 
     private static void hints() {

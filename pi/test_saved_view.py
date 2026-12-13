@@ -61,6 +61,16 @@ class SavedViewTest(unittest.TestCase):
         np.testing.assert_allclose(track[:, :3], [[c, 0, -.5], [2*c, 0, -1]], atol=1.e-6)
         np.testing.assert_allclose(track[0, 3:], [0, np.sin(np.pi/12), 0, np.cos(np.pi/12)], atol=1.e-6)
 
+    def test_xyzi_keeps_intensity_after_leveling_and_legacy_read(self):
+        checksum = self.archive()
+        with patch('gravity_frame.estimate', return_value=(self.g, 3, 'quiet_imu')):
+            header, xyzi, path = saved_view(self.scan, checksum, intensity=True)
+            self.assertEqual(VIEW_HEADER.unpack(header),
+                             (b'T1S2',1,2,hashlib.sha256(xyzi + path).digest()))
+            xyz, legacy_path = self.read(checksum)
+        np.testing.assert_equal(np.frombuffer(xyzi, '<f4'), [*xyz[0],4])
+        self.assertEqual(path, legacy_path.tobytes())
+
     def test_marked_metadata_and_examples_keep_original_bytes(self):
         with patch('gravity_frame.estimate', side_effect=AssertionError('unexpected gravity estimation')):
             for options in ({'marked': True}, {'frame': {'target_frame': 'map', 'z_axis': 'up'}},

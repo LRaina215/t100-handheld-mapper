@@ -41,7 +41,7 @@ def recording_bag(archive, folder, scan_id):
 
 
 @lru_cache(maxsize=1)
-def saved_view(archive_path, checksum):
+def saved_view(archive_path, checksum, intensity=False):
     # The checksum is part of the cache key so a recovered archive replaces its previous view.
     with ZipFile(archive_path) as archive, archive.open('map.pcd') as cloud:
         header = {}
@@ -61,7 +61,8 @@ def saved_view(archive_path, checksum):
         if not 0 <= points <= MAX_POINTS:
             raise ValueError('Too many points for the phone viewer')
         raw = cloud.read(points*20 + 1)
-        xyz = np.frombuffer(raw, dtype='<f4').reshape(points, 5)[:, :3]
+        records = np.frombuffer(raw, dtype='<f4').reshape(points, 5)
+        xyz = records[:, :3]
         with archive.open('trajectory.csv') as trajectory:
             # The estimator interpolates epoch timestamps, which need float64 precision.
             timed = np.loadtxt(trajectory, delimiter=',', skiprows=1, usecols=range(8),
@@ -84,8 +85,14 @@ def saved_view(archive_path, checksum):
                 except (GravityUnavailable, OSError, RuntimeError, ImportError) as exc:
                     print(f"保存预览 {info.get('id', '')} 沿用原坐标：{exc}", flush=True)
     poses = timed[:, 1:8].astype('<f4')
-    point_bytes = xyz.tobytes()
+    # Keep legacy clients byte-for-byte compatible, including the checksum.
+    if intensity:
+        xyzi = records[:, :4].copy()
+        xyzi[:, :3] = xyz
+        point_bytes = xyzi.tobytes()
+    else:
+        point_bytes = xyz.tobytes()
     pose_bytes = poses.tobytes()
     digest = sha256(point_bytes)
     digest.update(pose_bytes)
-    return VIEW_HEADER.pack(b'T1S1', points, len(poses), digest.digest()), point_bytes, pose_bytes
+    return VIEW_HEADER.pack(b'T1S2' if intensity else b'T1S1', points, len(poses), digest.digest()), point_bytes, pose_bytes

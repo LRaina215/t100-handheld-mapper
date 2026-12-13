@@ -51,7 +51,7 @@ final class PoseArrow {
         mesh.flip();
     }
 
-    void draw(float[] pose, TravelHeading heading, float[] vp, int width, int height, float stroke) {
+    void draw(float[] pose, TravelHeading heading, float[] vp, int width, int height, float stroke, float widthFactor) {
         float w = vp[3]*pose[0] + vp[7]*pose[1] + vp[11]*pose[2] + vp[15];
         if (width <= 0 || height <= 0 || w <= .001f) return;
         float x = (vp[0]*pose[0] + vp[4]*pose[1] + vp[8]*pose[2] + vp[12])/w;
@@ -66,7 +66,7 @@ final class PoseArrow {
         glUseProgram(program);
         glUniform2f(origin,x,y);
         glUniform2f(direction,dx/len,dy/len);
-        glUniform2f(pixelScale,2.35f*stroke/width,2.35f*stroke/height);
+        glUniform2f(pixelScale,widthFactor*stroke/width,widthFactor*stroke/height);
         glEnableVertexAttribArray(position);
         glEnableVertexAttribArray(color);
         mesh.position(0); glVertexAttribPointer(position,2,GL_FLOAT,false,20,mesh);

@@ -79,31 +79,36 @@ def write_pcd(path,pts,voxel):
 
 
 def lidar_frames(bag, gaps):
-    previous_stamp = None
-    previous_end = None
     with Reader(bag) as reader:
         links=[link for link in reader.connections if link.topic=='/livox/lidar'
                and link.msgtype=='livox_ros_driver2/msg/CustomMsg']
         if not links:
             raise ValueError('Missing /livox/lidar of type livox_ros_driver2/msg/CustomMsg')
-        for index, (_, _, payload) in enumerate(reader.messages(connections=links), 1):
-            stamp, raw = decode(payload)
-            duration = int(raw['stamp'].max())
-            if duration > 500_000_000:
-                raise ValueError(f'Unreasonable per-return scan interval in frame {index}')
-            end = stamp + duration/1e9
-            if previous_end is not None:
-                interval = stamp - previous_stamp
-                if interval <= 0 or end <= previous_end:
-                    raise ValueError(f'Non-increasing LiDAR timestamp at frame {index}')
-                if interval > MAX_LIDAR_GAP_S:
-                    gaps.append({'before_s': previous_stamp, 'after_s': stamp, 'duration_s': interval})
-            previous_stamp = stamp
-            previous_end = end
-            yield len(gaps), end, raw
+        yield from decode_frames((data for _, _, data in reader.messages(connections=links)), gaps)
 
 
-def rebuild_segment(frames, output, profile, map_voxel):
+def decode_frames(payloads, gaps):
+    previous_stamp = None
+    previous_end = None
+    for index, payload in enumerate(payloads, 1):
+        stamp, raw = decode(payload)
+        duration = int(raw['stamp'].max())
+        if duration > 500_000_000:
+            raise ValueError(f'Unreasonable per-return scan interval in frame {index}')
+        end = stamp + duration/1e9
+        if previous_end is not None:
+            interval = stamp - previous_stamp
+            if interval <= 0 or end <= previous_end:
+                raise ValueError(f'Non-increasing LiDAR timestamp at frame {index}')
+            if interval > MAX_LIDAR_GAP_S:
+                gaps.append({'before_s': previous_stamp, 'after_s': stamp, 'duration_s': interval})
+        previous_stamp = stamp
+        previous_end = end
+        yield len(gaps), end, raw
+
+
+def register_frames(frames, profile):
+    """Yield every arrival and its deskewed sensor points and world pose, if usable."""
     settings=PROFILES[profile]
     cfg=KISSConfig()
     cfg.data.max_range=settings['max_range']
@@ -113,21 +118,14 @@ def rebuild_segment(frames, output, profile, map_voxel):
     cfg.registration.max_num_threads=2
     solver=KissICP(cfg)
 
-    arrivals=0
-    poses=[]
-    chunks=[]
-    buffered=0
-    origin=None
-    compact_after = EXPORT_BATCH_POINTS
-    launch=time.monotonic()
-    for _, end, raw in frames:
-        arrivals+=1
+    for arrivals, (_, end, raw) in enumerate(frames, 1):
         offsets=raw['stamp']
         xyz=np.column_stack([raw[name] for name in ('x','y','z')]).astype(np.float64)
         ranges=np.linalg.norm(xyz,axis=1)
         selected=np.isfinite(xyz).all(axis=1)&np.isin(raw['tag']&0x30,(0,0x10))
         selected&=(ranges>=cfg.data.min_range)&(ranges<=cfg.data.max_range)
         if selected.sum()<30:
+            yield arrivals, end, None, None
             continue
         offsets=offsets[selected].astype(np.float64)
         normalized=(offsets-offsets.min())/max(1.,np.ptp(offsets))
@@ -135,6 +133,20 @@ def rebuild_segment(frames, output, profile, map_voxel):
         pose=solver.last_pose
         if not np.isfinite(pose).all():
             raise ValueError(f'KISS-ICP produced a non-finite pose in frame {arrivals}')
+        yield arrivals, end, frame, pose
+
+
+def rebuild_segment(frames, output, profile, map_voxel):
+    arrivals=0
+    poses=[]
+    chunks=[]
+    buffered=0
+    origin=None
+    compact_after = EXPORT_BATCH_POINTS
+    launch=time.monotonic()
+    for arrivals, end, frame, pose in register_frames(frames, profile):
+        if pose is None:
+            continue
         rot=Rotation.from_matrix(pose[:3,:3])
         poses.append([end,*pose[:3,3],*rot.as_quat()])
         origin=end if origin is None else origin

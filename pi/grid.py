@@ -483,7 +483,7 @@ def live(folder, grid):
     node.create_subscription(QuaternionStamped, '/t100/preview_alignment', on_alignment, 10)
     node.create_subscription(Odometry, ODOM, on_pose, qos_profile_sensor_data)
     node.create_subscription(PointCloud2, CLOUD, on_cloud, qos_profile_sensor_data)
-    node.create_timer(2., preview)
+    node.create_timer(.5, preview)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

@@ -288,3 +288,20 @@ h2 {
   color: #995206;
   font-weight: 550;
 }
+#scanDetails {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: .5em 1em;
+}
+#scanDetails dt { color: var(--quiet); }
+#scanDetails dd { margin: 0; text-align: right; }
+#scanFiles { color: var(--quiet); font: .9em/1.65 monospace; }
+#pairs { margin: .8em 0; }
+#pairs label { display: flex; align-items:center; gap: .6em; padding: .35em 0; cursor:pointer; }
+#pairs input { accent-color: #137969; }
+.manualPair { display: flex; gap: 1em; }
+.manualPair input { width: 100%; padding: .38em; margin-top:.3em; border:1px solid #bbcccd; border-radius:.3em; }
+#loopError { color: #9d4013; }
+#selectLoops .runLoop { margin-top: 1em; background:#0d7768; color:white; width:100%; padding:.6em; border-radius:.4em; }
+#desktop #pkgInfo { flex:none; border-radius:50%; }
+#desktop #pkgInfo:hover { color:#8bf1ce; }

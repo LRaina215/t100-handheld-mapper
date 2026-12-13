@@ -851,7 +851,8 @@ class Handler(BaseHTTPRequestHandler):
         from saved_view import saved_view
 
         try:
-            buffers = saved_view(SCANS/scan_id/'scan.zip', state['sha256'])
+            buffers = saved_view(SCANS/scan_id/'scan.zip', state['sha256'],
+                                 intensity=self.headers.get('X-T100-Preview') == 'xyzi')
         except (OSError, BadZipFile, ValueError, KeyError) as exc:
             print(f'Unable to read saved view for {scan_id}: {exc}', flush=True)
             self.reply({'error':'无法读取保存地图'}, 500)
